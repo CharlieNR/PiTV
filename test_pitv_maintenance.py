@@ -55,7 +55,7 @@ class CompleteShutdownTests(unittest.TestCase):
             self.assertEqual(pitv_maintenance._complete_shutdown_worker(), 0)
 
         self.assertEqual(events, [
-            ("run", [str(pitv_maintenance.CEC_COMMAND_SCRIPT), "standby 0"]),
+            ("run", [str(Path(__file__).with_name("cec-cmd.sh")), "standby 0"]),
             ("sleep", 10),
             ("run", ["/usr/bin/systemctl", "poweroff"]),
         ])
