@@ -4,6 +4,8 @@ from __future__ import annotations
 import importlib.util
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 HELPER_PATH = Path(__file__).with_name("pitv-maintenance.py")
 SPEC = importlib.util.spec_from_file_location("pitv_maintenance", HELPER_PATH)
@@ -11,6 +13,47 @@ if SPEC is None or SPEC.loader is None:
     raise RuntimeError("Could not load pitv-maintenance.py for tests.")
 pitv_maintenance = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(pitv_maintenance)
+
+
+class CompleteShutdownTests(unittest.TestCase):
+    def test_shutdown_request_uses_a_detached_fixed_worker(self):
+        with patch.object(pitv_maintenance, "_read_config", return_value={}), \
+             patch.object(pitv_maintenance, "_write_status") as write_status, \
+             patch.object(pitv_maintenance, "_append_log"), \
+             patch.object(pitv_maintenance, "_systemd_run") as systemd_run:
+            pitv_maintenance._start_system_action("complete-shutdown")
+
+        write_status.assert_called_once()
+        args = systemd_run.call_args.args
+        kwargs = systemd_run.call_args.kwargs
+        self.assertTrue(args[0].startswith("pitv-maint-complete-shutdown-"))
+        self.assertEqual(args[1], [
+            str(pitv_maintenance.HELPER_PATH), "complete-shutdown-worker"
+        ])
+        self.assertTrue(kwargs.get("nonblocking"))
+
+    def test_worker_sends_tv_standby_then_waits_then_powers_off(self):
+        events = []
+
+        def fake_run(command, **kwargs):
+            events.append(("run", command))
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        def fake_sleep(seconds):
+            events.append(("sleep", seconds))
+
+        with patch.object(pitv_maintenance, "_read_config", return_value={}), \
+             patch.object(pitv_maintenance, "_write_status"), \
+             patch.object(pitv_maintenance, "_append_log"), \
+             patch.object(pitv_maintenance.subprocess, "run", side_effect=fake_run), \
+             patch.object(pitv_maintenance.time, "sleep", side_effect=fake_sleep):
+            self.assertEqual(pitv_maintenance._complete_shutdown_worker(), 0)
+
+        self.assertEqual(events, [
+            ("run", [str(pitv_maintenance.CEC_COMMAND_SCRIPT), "standby 0"]),
+            ("sleep", 10),
+            ("run", ["/usr/bin/systemctl", "poweroff"]),
+        ])
 
 
 class UpToDateDetectionTests(unittest.TestCase):
