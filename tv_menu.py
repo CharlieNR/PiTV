@@ -4744,6 +4744,7 @@ def _settings_current_items():
             ("Update stable / main", "", "Back up settings and update from main", "CONFIRM_UPDATE_STABLE"),
             ("Restart PiTV menu", "", "Restart only the menu service", "CONFIRM_RESTART_MENU"),
             ("Reboot Raspberry Pi", "", "Restart the entire device", "CONFIRM_REBOOT"),
+            ("Complete shutdown", "", "Turn off the TV, wait 10 seconds, then power off the Raspberry Pi", "CONFIRM_COMPLETE_SHUTDOWN"),
             ("Change admin code", "", "Replace the six-digit Settings authorisation code", "CHANGE_EMERGENCY_CODE"),
             ("Back", "", "Return to Settings", "BACK"),
         ]
@@ -4822,6 +4823,9 @@ def _settings_start_maintenance(action, branch=None):
     elif action == "reboot":
         args = ["reboot"]
         label = "Raspberry Pi reboot"
+    elif action == "complete-shutdown":
+        args = ["complete-shutdown"]
+        label = "Complete shutdown"
     else:
         _settings_set_message("Unsupported maintenance operation.")
         return False
@@ -5207,6 +5211,8 @@ def _settings_execute_confirm():
         _settings_start_maintenance("restart-menu")
     elif action == "REBOOT":
         _settings_start_maintenance("reboot")
+    elif action == "COMPLETE_SHUTDOWN":
+        _settings_start_maintenance("complete-shutdown")
     else:
         _settings_set_message("No operation was performed.")
     settings_authorized_until = max(settings_authorized_until, time.monotonic() + 1.0)
@@ -5323,6 +5329,11 @@ def _settings_select_action(item):
         _settings_begin_confirmation("RESTART_MENU", "Restart the PiTV menu service?")
     elif action == "CONFIRM_REBOOT":
         _settings_begin_confirmation("REBOOT", "Reboot the Raspberry Pi?")
+    elif action == "CONFIRM_COMPLETE_SHUTDOWN":
+        _settings_begin_confirmation(
+            "COMPLETE_SHUTDOWN",
+            "Turn off the TV, then shut down the Raspberry Pi after 10 seconds?"
+        )
     elif action == "CHANGE_EMERGENCY_CODE":
         _settings_begin_text_input("Enter the new six-digit admin code", "pin", "EMERGENCY_CODE_CHANGE")
     elif action == "LOG_VIEW":
