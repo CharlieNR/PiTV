@@ -27,6 +27,7 @@ LOG_PATH = Path("/tmp/pitv-settings-maintenance.log")
 CONTROL_KEY_PATH = Path("/etc/pitv/control.key")
 RUNNER_PATH = Path("/usr/local/lib/pitv/deploy-runner.sh")
 HELPER_PATH = Path("/usr/local/sbin/pitv-maintenance")
+CEC_COMMAND_SCRIPT = Path("/opt/pitv/cec-cmd.sh")
 ALLOWED_BRANCHES = {"experimental", "main"}
 
 
@@ -433,9 +434,62 @@ def _start_update(branch: str) -> None:
     _systemd_run(unit, [str(HELPER_PATH), "update-worker", branch], nonblocking=True)
 
 
+def _complete_shutdown_worker() -> int:
+    """Turn off the TV over HDMI-CEC, allow it to enter standby, then power off."""
+    _read_config()
+    _write_status(
+        "running",
+        "Turning off the TV; the Raspberry Pi will shut down in 10 seconds.",
+    )
+    _append_log("Complete shutdown: sending the TV standby command over HDMI-CEC.")
+
+    # A failed CEC attempt must not leave the Raspberry Pi running indefinitely.
+    # The command has a timeout because cec-client can occasionally hang on a
+    # busy or disconnected HDMI bus.
+    try:
+        if CEC_COMMAND_SCRIPT.is_symlink() or not CEC_COMMAND_SCRIPT.is_file():
+            raise RuntimeError("The trusted HDMI-CEC command script is missing.")
+        cec_result = subprocess.run(
+            [str(CEC_COMMAND_SCRIPT), "standby 0"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=8,
+            check=False,
+        )
+        if cec_result.returncode:
+            detail = (cec_result.stderr or cec_result.stdout or "").strip()
+            raise RuntimeError(
+                detail or f"cec-cmd.sh exited with status {cec_result.returncode}"
+            )
+        _append_log("TV standby command sent over HDMI-CEC.")
+    except Exception as exc:
+        _append_log(
+            f"TV standby command failed ({type(exc).__name__}); "
+            "continuing with the Raspberry Pi shutdown."
+        )
+
+    _append_log("Waiting 10 seconds before powering off the Raspberry Pi.")
+    time.sleep(10)
+    _append_log("Issuing Raspberry Pi poweroff.")
+    result = subprocess.run(
+        ["/usr/bin/systemctl", "poweroff"],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=20,
+        check=False,
+    )
+    if result.returncode:
+        detail = (result.stderr or result.stdout or "").strip()
+        raise RuntimeError(detail or "systemctl poweroff failed.")
+    return 0
+
+
 def _start_system_action(action: str) -> None:
     _read_config()
     unit = f"pitv-maint-{action}-{int(time.time())}"
+    nonblocking = False
     if action == "restart-menu":
         argv = ["/usr/bin/systemctl", "restart", "pitv-menu.service"]
         message = "PiTV menu restart requested."
@@ -449,13 +503,17 @@ def _start_system_action(action: str) -> None:
         os.chmod(flag, 0o600)
         argv = ["/usr/bin/systemctl", "reboot"]
         message = "Raspberry Pi reboot requested."
+    elif action == "complete-shutdown":
+        argv = [str(HELPER_PATH), "complete-shutdown-worker"]
+        message = "Complete shutdown queued: TV standby, then Raspberry Pi poweroff in 10 seconds."
+        nonblocking = True
     else:
         raise RuntimeError("Unsupported system action.")
     # Publish before launch: restarting pitv-menu can stop the caller's service
     # cgroup almost immediately after systemd has accepted the transient unit.
     _write_status("queued", message)
     _append_log(message)
-    _systemd_run(unit, argv)
+    _systemd_run(unit, argv, nonblocking=nonblocking)
 
 
 def _print_status() -> None:
@@ -482,12 +540,17 @@ def main(argv: list[str]) -> int:
         if args == ["reboot"]:
             _start_system_action("reboot")
             return 0
+        if args == ["complete-shutdown"]:
+            _start_system_action("complete-shutdown")
+            return 0
+        if args == ["complete-shutdown-worker"]:
+            return _complete_shutdown_worker()
         if len(args) == 2 and args[0] == "update" and args[1] in ALLOWED_BRANCHES:
             _start_update(args[1])
             return 0
         if len(args) == 2 and args[0] == "update-worker" and args[1] in ALLOWED_BRANCHES:
             return _update_worker(args[1])
-        print("Usage: pitv-maintenance <status|restart-menu|reboot|update experimental|update main>", file=sys.stderr)
+        print("Usage: pitv-maintenance <status|restart-menu|reboot|complete-shutdown|update experimental|update main>", file=sys.stderr)
         return 2
     except Exception as exc:
         _write_status("failed", f"Maintenance failed: {type(exc).__name__}: {exc}")
