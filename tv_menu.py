@@ -4744,8 +4744,8 @@ def _settings_current_items():
             ("Update stable / main", "", "Back up settings and update from main", "CONFIRM_UPDATE_STABLE"),
             ("Restart PiTV menu", "", "Restart only the menu service", "CONFIRM_RESTART_MENU"),
             ("Reboot Raspberry Pi", "", "Restart the entire device", "CONFIRM_REBOOT"),
-            ("Complete shutdown", "", "Turn off the TV, wait 10 seconds, then power off the Raspberry Pi", "CONFIRM_COMPLETE_SHUTDOWN"),
             ("Change admin code", "", "Replace the six-digit Settings authorisation code", "CHANGE_EMERGENCY_CODE"),
+            ("Complete shutdown", "", "Turn off the TV, wait 10 seconds, then power off the Raspberry Pi", "CONFIRM_COMPLETE_SHUTDOWN"),
             ("Back", "", "Return to Settings", "BACK"),
         ]
     if page == "LOGS":
