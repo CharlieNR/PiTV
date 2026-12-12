@@ -239,8 +239,9 @@ sudo mkdir -p /etc/pitv
 getent group pitv >/dev/null || sudo groupadd pitv
 
 # Install a fixed-action maintenance helper. The TV UI can request only
-# approved updates, a PiTV menu restart, or a device reboot; it cannot pass
-# arbitrary shell commands through sudo. The helper and deployment runner are
+# approved updates, a PiTV menu restart, a device reboot, or a complete
+# TV-and-Pi shutdown; it cannot pass arbitrary shell commands through sudo.
+# The helper and deployment runner are
 # installed root-owned outside the user-writable checkout.
 if [ -f pitv-maintenance.py ]; then
     sudo install -D -o root -g root -m 0755 pitv-maintenance.py /usr/local/sbin/pitv-maintenance
@@ -254,7 +255,7 @@ sudo chown root:root /etc/pitv/maintenance.json
 sudo chmod 644 /etc/pitv/maintenance.json
 # Exact argument lists only: the internal update-worker action is reserved
 # for detached systemd units and is not exposed through the menu user's sudo.
-printf '%s ALL=(root) NOPASSWD: /usr/local/sbin/pitv-maintenance status, /usr/local/sbin/pitv-maintenance restart-menu, /usr/local/sbin/pitv-maintenance reboot, /usr/local/sbin/pitv-maintenance update experimental, /usr/local/sbin/pitv-maintenance update main\n' "$PITV_USER" \
+printf '%s ALL=(root) NOPASSWD: /usr/local/sbin/pitv-maintenance status, /usr/local/sbin/pitv-maintenance restart-menu, /usr/local/sbin/pitv-maintenance reboot, /usr/local/sbin/pitv-maintenance complete-shutdown, /usr/local/sbin/pitv-maintenance update experimental, /usr/local/sbin/pitv-maintenance update main\n' "$PITV_USER" \
     | sudo tee /etc/sudoers.d/pitv-maintenance >/dev/null
 sudo chown root:root /etc/sudoers.d/pitv-maintenance
 sudo chmod 440 /etc/sudoers.d/pitv-maintenance
