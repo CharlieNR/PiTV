@@ -1,4 +1,4 @@
-"""Hardware-free tests for PiTV's update no-op decision."""
+"""Hardware-free tests for PiTV's maintenance helper."""
 from __future__ import annotations
 
 import importlib.util
@@ -43,6 +43,11 @@ class CompleteShutdownTests(unittest.TestCase):
             events.append(("sleep", seconds))
 
         with patch.object(pitv_maintenance, "_read_config", return_value={}), \
+             patch.object(
+                 pitv_maintenance,
+                 "CEC_COMMAND_SCRIPT",
+                 Path(__file__).with_name("cec-cmd.sh"),
+             ), \
              patch.object(pitv_maintenance, "_write_status"), \
              patch.object(pitv_maintenance, "_append_log"), \
              patch.object(pitv_maintenance.subprocess, "run", side_effect=fake_run), \
