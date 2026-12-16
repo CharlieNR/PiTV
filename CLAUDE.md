@@ -24,6 +24,9 @@ longer clears a lockdown.
 - The menu is `tv_menu.py`, run by the **`pitv-menu`** systemd service
   (`pitv-menu.service`) as the installer account (resolved by `deploy.sh`) on **tty1**
   (`TERM=linux`, no X11 — it draws to the Linux framebuffer console).
+  It is `Type=idle` and ordered like `getty@tty1`; it must **never** be
+  `After=multi-user.target` — it is installed into that target, so that line
+  makes a boot-time ordering cycle (`test_pitv_units.py` guards this).
 - Deployed copy lives in **`/opt/pitv/`**. Deploy with **`./deploy.sh`**
   (copies `*.sh *.py *.service` + the plugin folder to `/opt/pitv`, reloads
   the service, offers a reboot).

@@ -1,12 +1,19 @@
 [Unit]
 Description=PiTV Menu Display
-# multi-user.target means the system is fully booted — no more kernel/systemd
-# messages scrolling through tty1 after we take it over.
-After=multi-user.target
+# Take over tty1 the same way the login prompt (getty@tty1) does: after user
+# sessions are allowed and the boot splash has quit. Never order this unit
+# After=multi-user.target: [Install] below makes multi-user.target *want* it,
+# and a target is automatically ordered after the units it wants, so that
+# line creates an ordering cycle ("Transaction order is cyclic") which systemd
+# resolves by dropping jobs, leaving boot stuck.
+After=systemd-user-sessions.service plymouth-quit-wait.service getty-pre.target
 Conflicts=getty@tty1.service
 
 [Service]
-Type=simple
+# idle: wait until the boot's other start-up jobs have been dispatched (at most
+# about 5 s) before taking over tty1, so boot messages don't scroll over the
+# menu. This replaces the old ordering against multi-user.target.
+Type=idle
 User=@PITV_USER@
 Group=@PITV_GROUP@
 
