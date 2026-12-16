@@ -1,6 +1,6 @@
 # PiTV
 
-Turn a Raspberry Pi connected to your TV into a useful TV hub: control TV power and HDMI inputs, browse screensavers and games, mirror Apple devices with AirPlay, and optionally control it from Apple Home using Homebridge.
+Turn a Raspberry Pi connected to your TV into a useful TV hub: control TV power and HDMI inputs, browse screensavers and games, play music from Apple devices as an AirPlay speaker, mirror their screens with AirPlay, and optionally control it from Apple Home using Homebridge.
 
 PiTV also includes admin and guest web pages. The guest page is handy when friends or family want a simple remote on their phones without needing SSH access.
 
@@ -87,7 +87,7 @@ The three services should show as running. The admin page is at `http://<pi-ip-a
 
 ### V2 home screen and on-TV Settings
 
-The V2 home screen puts the game carousel above the five shortcuts: Fire, Clock + Stars, Matrix Rain, Stream Music and Games. The carousel moves between available games with a smooth regional transition; the active card is highlighted and marked by a brighter, wider dot. Games are included only if the corresponding executable is installed. Selecting a carousel or Recently Played entry still uses the existing game PIN prompt.
+The V2 home screen puts the game carousel above the six shortcuts: Fire, Clock + Stars, Matrix Rain, Stream Music, Screen Mirror and Games. Stream Music makes PiTV an AirPlay **speaker** (audio only — it does not appear under Screen Mirroring); Screen Mirror shows your iPhone or iPad screen at its own shape, with black borders rather than stretching, and follows the device when you rotate it. The carousel moves between available games with a smooth regional transition; the active card is highlighted and marked by a brighter, wider dot. Games are included only if the corresponding executable is installed. Selecting a carousel or Recently Played entry still uses the existing game PIN prompt.
 
 The home screen also records the most recently launched games locally in the PiTV state file. Entries are unique and newest-first, up to six games. The carousel's autoplay setting and interval persist through reboots and ordinary updates.
 
@@ -236,8 +236,9 @@ CEC depends on the TV, HDMI wiring and CEC settings. Selecting an input is not t
 | `screen fire [seconds]` | Run the fire screensaver. |
 | `screen clock [seconds]` | Run the clock screensaver. |
 | `screen matrix [seconds]` | Run the Matrix-style screensaver. |
-| `screen music` | Start the AirPlay/mirroring receiver and its status screen. |
-| `screen mirror` | Alias for `screen music`. |
+| `screen music` | Start the AirPlay speaker (Shairport Sync) and its now-playing screen. |
+| `screen mirror` | Start AirPlay screen mirroring (UxPlay). |
+| `screen mirror output auto\|kms\|fbdev\|status` | Choose the mirroring video path. `auto` (default) uses the KMS hardware plane and falls back to the framebuffer if KMS fails; force `fbdev` if mirroring connects but the picture stays black. |
 | `screen game <name>` | Launch a game if its executable is installed. Games require a player PIN. |
 | `screen controller` | Scan for a Bluetooth controller for 60 seconds; put it into pairing mode first. |
 
@@ -370,7 +371,8 @@ To exit Music, use the remote's Back/Home control or the keyboard's `Esc`, `q`, 
 
 ```bash
 screen log
-tail -n 100 /tmp/uxplay.log
+tail -n 100 /tmp/shairport-sync.log   # Stream Music
+tail -n 100 /tmp/uxplay.log           # Screen Mirror
 sudo journalctl -u pitv-menu.service --since "15 minutes ago" --no-pager
 ```
 

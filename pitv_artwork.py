@@ -19,7 +19,8 @@ _CACHE_ROOT = os.path.join(os.path.expanduser("~"), ".cache", "pitv")
 _ICON_CACHE_DIR = os.path.join(_CACHE_ROOT, "icons")
 _ART_CACHE_DIR = os.path.join(_CACHE_ROOT, "artwork")
 _ICON_RASTER_VERSION = "v1"
-_ART_CACHE_VERSION = "v1"
+# v2: Stream Music and Screen Mirror became separate destinations with new icons.
+_ART_CACHE_VERSION = "v2"
 
 # Only actual menu/game destinations are listed here. Matrix rain deliberately
 # stays as its existing animated-looking rain artwork rather than a static icon.
@@ -30,7 +31,8 @@ ICON_MAP = {
     "DURATION_1": "clock",
     "DURATION_2": "clock",
     "DURATION_3": "clock",
-    "MIRROR": "airplay",
+    "MUSIC": "speaker",
+    "MIRROR": "screen-share",
     "AIRPLAY": "airplay",
     "GAMES": "gamepad-2",
     "IMPOSTER": "user-round-x",
@@ -57,6 +59,7 @@ ICON_MAP = {
 _PALETTES = {
     "FIRE": ((31, 15, 39), (239, 74, 25), (255, 191, 64)),
     "CLOCK": ((6, 17, 54), (31, 77, 149), (171, 222, 255)),
+    "MUSIC": ((10, 22, 46), (22, 110, 128), (94, 240, 196)),
     "MIRROR": ((13, 14, 48), (50, 52, 180), (45, 220, 255)),
     "GAMES": ((13, 12, 52), (96, 37, 156), (255, 76, 173)),
     "IMPOSTER": ((14, 18, 43), (46, 55, 111), (248, 82, 141)),
@@ -143,6 +146,7 @@ _STANDALONE_UI_ICONS = {
     "house",
     "lock-keyhole",
     "monitor",
+    "screen-share",
     "scroll-text",
     "settings",
     "user-round",

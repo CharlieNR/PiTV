@@ -38,8 +38,10 @@ Screensavers (optional duration in seconds):
   screen matrix [seconds]
 
 Other modes:
-  screen music                 AirPlay music receiver + status screen
-  screen mirror                alias for screen music
+  screen music                 AirPlay speaker (audio only) + now-playing screen
+  screen mirror                AirPlay screen mirroring (keeps the phone's shape)
+  screen mirror output <auto|kms|fbdev|status>
+                               mirroring video path (auto = KMS, fbdev fallback)
   screen game <name>   e.g. snake tetris invaders breakout shooter tictactoe
                             tyrian moonbuggy supertux boulderdash 2048 sudoku
                             minesweeper curseofwar nethack crawl dopewars
@@ -477,8 +479,27 @@ case "$CMD" in
         _send "RUN ${CMD^^} ${DUR}"
         ;;
 
-    music|mirror)
-        _send "RUN MIRROR INDEFINITE"
+    music)
+        _send "RUN MUSIC INDEFINITE"
+        ;;
+
+    mirror)
+        case "${2:-}" in
+            "")
+                _send "RUN MIRROR INDEFINITE"
+                ;;
+            output)
+                shift 2
+                exec python3 /opt/pitv/pitv-config.py mirror output "$@"
+                ;;
+            status)
+                exec python3 /opt/pitv/pitv-config.py mirror status
+                ;;
+            *)
+                echo "Usage: screen mirror [status | output auto|kms|fbdev|status]" >&2
+                exit 1
+                ;;
+        esac
         ;;
 
     game)

@@ -875,3 +875,30 @@ def _clear_framebuffer_unlocked(device: str = "/dev/fb0") -> None:
 def clear_framebuffer(device: str = "/dev/fb0") -> None:
     with DISPLAY_LOCK:
         _clear_framebuffer_unlocked(device)
+
+
+def blank_for_external_video(device: str = "/dev/fb0") -> dict[str, Any]:
+    """Blank every page and make page 0 the visible scanout page.
+
+    PiTV's renderer page-flips between two framebuffer pages. External video
+    writers such as GStreamer's fbdevsink always write at y=0, so if PiTV had
+    last flipped to the second page their output would land in the hidden page
+    and the TV would show black. Returns the visible geometry for callers that
+    need to size a video pipeline.
+    """
+    with DISPLAY_LOCK:
+        _clear_framebuffer_unlocked(device)
+        with open(device, "r+b", buffering=0) as fb:
+            info = _framebuffer_info(fb.fileno())
+            if info["yoffset"] or info["xoffset"]:
+                try:
+                    _pan_to_page(fb.fileno(), 0)
+                except OSError:
+                    pass
+                info = _framebuffer_info(fb.fileno())
+        return {
+            "width": info["width"],
+            "height": info["height"],
+            "bits_per_pixel": info["bits_per_pixel"],
+            "yoffset": info["yoffset"],
+        }

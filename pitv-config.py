@@ -8,6 +8,7 @@
   screen network status              who may reach the web portals
   screen network allow <cidr>        add an allowed client range
   screen network clear               allow any address again
+  screen mirror output <mode>        screen-mirroring video path (auto|kms|fbdev)
 
 Sky Q switching ON/OFF goes through the FIFO instead (tv_menu owns that state
 while it's running); this is the read-only/system half.
@@ -268,6 +269,33 @@ def cmd_carousel(args):
 
 
 
+MIRROR_OUTPUTS = ("auto", "kms", "fbdev")
+
+
+def cmd_mirror(args):
+    """Read or persist the screen-mirroring video output path."""
+    current = str(pitv_state.read_value("MIRROR_OUTPUT", "auto")).strip().lower()
+    if current not in MIRROR_OUTPUTS:
+        current = "auto"
+    if args[:1] in (["status"], []) or args == ["output"] or args[:2] == ["output", "status"]:
+        print(f"Screen mirror output: {current}")
+        print("  auto  : KMS hardware plane, falling back to the framebuffer if KMS fails")
+        print("  kms   : always use the KMS hardware plane (lightest)")
+        print("  fbdev : always use the framebuffer path (compatibility)")
+        print("Change it with: screen mirror output auto|kms|fbdev")
+        return
+    if args[0] != "output" or len(args) != 2 or args[1].lower() not in MIRROR_OUTPUTS:
+        print("Usage: screen mirror output auto|kms|fbdev|status", file=sys.stderr)
+        sys.exit(2)
+    choice = args[1].lower()
+    try:
+        pitv_state.write_value("MIRROR_OUTPUT", choice)
+    except Exception as exc:
+        print(f"Could not save the mirror output: {exc}", file=sys.stderr)
+        sys.exit(1)
+    print(f"Screen mirror output set to {choice}. It applies the next time Screen Mirror opens.")
+
+
 def main():
     args = sys.argv[1:]
     cmd = args[0] if args else ""
@@ -281,8 +309,10 @@ def main():
         cmd_interface(args[1:])
     elif cmd == "carousel":
         cmd_carousel(args[1:])
+    elif cmd == "mirror":
+        cmd_mirror(args[1:])
     else:
-        print("Usage: pitv-config.py <sky|control|network|interface> ...")
+        print("Usage: pitv-config.py <sky|control|network|interface|carousel|mirror> ...")
         sys.exit(1)
 
 

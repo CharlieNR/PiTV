@@ -1,7 +1,7 @@
 # PiTV — project guide
 
 A Raspberry Pi Zero 2 W wired to a TV that boots straight into a full-screen
-curses menu (screensavers, retro games, AirPlay screen mirroring) and exposes
+curses menu (screensavers, retro games, an AirPlay speaker and AirPlay screen mirroring) and exposes
 the TV's power to Apple HomeKit over HDMI-CEC.
 
 Versioning is **ChronosVer** (`vYYYY.MAJOR.MINOR.BUG`); the canonical value is
@@ -28,7 +28,8 @@ longer clears a lockdown.
   (copies `*.sh *.py *.service` + the plugin folder to `/opt/pitv`, reloads
   the service, offers a reboot).
 - Logs: `/tmp/pitv.log` (menu), `/tmp/pitv-mapper.log` (controller mapper),
-  `/tmp/pitv-game.log` (last game's stderr), `/tmp/uxplay.log` (mirroring).
+  `/tmp/pitv-game.log` (last game's stderr), `/tmp/uxplay.log` (screen mirror),
+  `/tmp/shairport-sync.log` (Stream Music).
 - Shared modules: `pitv_secrets.py` (emergency code, password hashing, signed
   commands) and `pitv-config.py` (the `screen sky|control|network` settings).
 
@@ -111,12 +112,36 @@ components in `/etc/apt/sources.list` first). The games menu (`_draw_card_list`)
 scrolls now that the list is long — the highlighted card stays in view with
 `^ more ^` / `v more v` hints.
 
-## Screen mirroring
+## AirPlay: Stream Music vs Screen Mirror
 
-`run_mirror()` releases the console (`endwin`) and runs **uxplay** with a
-`kmssink` render-rectangle sized to show the phone centred at its own
-(portrait) shape, falling back to a fullscreen sink if that fails.
-Needs `uxplay` + gstreamer plugins + `avahi-daemon` (mDNS).
+Two separate home shortcuts, two separate receivers, never running together:
+
+- **Stream Music** (`run_music`, key `MUSIC`, `screen music`) runs **Shairport
+  Sync only** (AirPlay 2, `--service-type=airplay2`, timed by `nqptp`), so the
+  iPhone lists PiTV as a **speaker** and never under Screen Mirroring. There is
+  no UxPlay fallback any more — UxPlay always advertises video. If Shairport is
+  missing or dies, the page says so (log: `/tmp/shairport-sync.log`).
+- **Screen Mirror** (`run_screen_mirror`, key `MIRROR`, `screen mirror`) runs
+  **UxPlay** with its own stable, locally administered device ID
+  (`_mirror_device_id`) so iOS never merges it with the Shairport speaker.
+  The PiTV waiting page shows until UxPlay logs *Begin streaming to GStreamer
+  video pipeline*; then the framebuffer is blanked (page 0 made visible via
+  `pitv_framebuffer.blank_for_external_video`) and the menu stops drawing.
+  The `-dacp` file disappearing or *lost connection* returns to the waiting
+  page.
+- **Video path** (`_mirror_uxplay_args`): `kms` = V4L2 hardware decode →
+  `kmssink driver-name=vc4` on a hardware plane, **no** `force-modesetting`
+  (that switched the HDMI mode and made the TV stretch the picture) and **no**
+  fixed render-rectangle (that broke rotation). kmssink fits each frame at its
+  own aspect ratio and re-fits when the phone rotates. `fbdev` = compatibility
+  path: `videobox autocrop` pads (never stretches) into a fixed 1280x720 box,
+  `v4l2convert` scales it in hardware, `fbdevsink` writes it. `auto` (default)
+  uses KMS and switches to fbdev for the rest of the menu process if KMS
+  errors. `screen mirror output auto|kms|fbdev` (`MIRROR_OUTPUT` in the state
+  file). Stream box is 1280x720 (`MIRROR_SIZE`) to stay light on a Zero 2 W.
+- Both receivers run at `nice -10` when the service allows it
+  (`LimitNICE=-10` in `pitv-menu.service`, checked by
+  `_receiver_priority_prefix`), so menu work cannot starve audio.
 
 ## Sky Q remote (off by default)
 

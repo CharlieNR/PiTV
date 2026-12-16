@@ -1535,7 +1535,7 @@ function fillAdminPin(name,pin){
     if(status)status.textContent='Open a player PIN keypad on the TV first, then tap '+name+' again.';
     return;
   }
-  if(!/^\d{6}$/.test(String(pin))){
+  if(!/^\\d{6}$/.test(String(pin))){
     if(status)status.textContent='This PIN is not six digits, so it was not sent.';
     return;
   }

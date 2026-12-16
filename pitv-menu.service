@@ -34,6 +34,11 @@ ExecStartPre=-/bin/sh -c '\
 # 2) Clear any leftover boot messages from tty1 so the menu starts on a blank screen
 ExecStartPre=-/bin/sh -c 'printf "\033[2J\033[H" > /dev/tty1'
 
+# Let the AirPlay receivers (Shairport Sync, UxPlay) run at nice -10, ahead of
+# the menu's own threads, so audio is not starved on a busy Pi Zero 2 W.
+# This only permits raising priority; nothing else runs at -10.
+LimitNICE=-10
+
 ExecStart=/usr/bin/python3 /opt/pitv/tv_menu.py
 
 Restart=always

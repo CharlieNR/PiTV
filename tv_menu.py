@@ -123,7 +123,7 @@ except ImportError:
     EVDEV_OK = False
 
 # ChronosVer: vYYYY.MAJOR.MINOR.BUG
-VERSION = "v2026.2.3.18"
+VERSION = "v2026.2.4.0"
 
 # ─────────────────────────────────────────────────────────────────────
 # LOG SYSTEM
@@ -439,7 +439,8 @@ ART_OPTIONS = [
     ("FIRE",          "FIRE",   "FIRE"),
     ("CLOCK + STARS", None,     "CLOCK"),
     ("MATRIX RAIN",   None,     "MATRIX"),
-    ("STREAM MUSIC",  "MIRROR", "MIRROR"),
+    ("STREAM MUSIC",  "MUSIC",  "MUSIC"),
+    ("SCREEN MIRROR", "MIRROR", "MIRROR"),
     ("GAMES",         "GAMES",  "GAMES"),
 ]
 
@@ -3141,106 +3142,171 @@ def run_noughts(stdscr, vs_computer=False):
         log("Noughts & Crosses: stop")
 
 
-def run_mirror(stdscr):
+# ─────────────────────────────────────────────────────────────────────
+# AIRPLAY RECEIVERS
+#
+# Stream Music and Screen Mirror are deliberately two different receivers:
+#
+#   * Stream Music runs Shairport Sync only. It advertises an AirPlay 2
+#     *audio* receiver, so iPhones list PiTV as a speaker and never offer it
+#     under Screen Mirroring.
+#   * Screen Mirror runs UxPlay, which advertises AirPlay video. It uses a
+#     different AirPlay device ID from Shairport Sync, so iOS cannot confuse
+#     the cached capabilities of one with the other.
+#
+# Only one receiver runs at a time, and only while its screen is open.
+# ─────────────────────────────────────────────────────────────────────
+
+AIRPLAY_NAME = "PiTV"
+
+# Both receivers run a little ahead of the menu's own threads so that a
+# busy moment in PiTV (rendering, CEC polling) cannot starve the audio path.
+# This needs LimitNICE in pitv-menu.service; without it nothing changes.
+RECEIVER_NICE = -10
+
+MIRROR_LOG = "/tmp/uxplay.log"
+MIRROR_DACP = "/tmp/pitv-mirror-dacp"
+# The phone fits its picture inside this box at its own aspect ratio (a
+# portrait iPhone arrives roughly 332x720, a landscape one 1280x590). 720p is
+# deliberately modest: it keeps Wi-Fi bitrate, decoder memory (CMA) and the
+# Zero 2 W's memory bandwidth comfortable. The TV-side scaling is free on the
+# KMS path because the display hardware does it.
+MIRROR_SIZE = (1280, 720)
+MIRROR_FPS_KMS = 30
+MIRROR_FPS_FBDEV = 25
+MIRROR_OUTPUTS = ("auto", "kms", "fbdev")
+
+# Set once KMS output has failed in this menu process, so later sessions go
+# straight to the framebuffer fallback instead of failing again.
+_mirror_kms_failed = False
+_mirror_hw_decoder = None   # cached: bool once probed
+
+
+def _receiver_priority_prefix() -> list:
+    """Return a `nice` prefix when the service is allowed to raise priority."""
+    try:
+        import resource
+        soft, _hard = resource.getrlimit(resource.RLIMIT_NICE)
+    except (ImportError, AttributeError, ValueError, OSError):
+        return []
+    # RLIMIT_NICE n permits niceness down to 20 - n.
+    if soft != resource.RLIM_INFINITY and soft < 20 - RECEIVER_NICE:
+        return []
+    nice_bin = shutil.which("nice") or ("/usr/bin/nice" if os.path.exists("/usr/bin/nice") else None)
+    return [nice_bin, "-n", str(RECEIVER_NICE)] if nice_bin else []
+
+
+def _stop_process(proc) -> None:
+    if proc is None or proc.poll() is not None:
+        return
+    try:
+        proc.terminate()
+        proc.wait(timeout=3)
+    except subprocess.TimeoutExpired:
+        try:
+            proc.kill()
+            proc.wait(timeout=2)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    except OSError:
+        pass
+
+
+def _close_quietly(handle) -> None:
+    if handle not in (None, subprocess.DEVNULL):
+        try:
+            handle.close()
+        except OSError:
+            pass
+
+
+def _remove_quietly(path: str) -> None:
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+
+
+def _render_v2_view(state: dict) -> None:
+    """Render a full-screen V2 page, using the menu's normal error handling."""
+    if not _ensure_v2_renderer():
+        _wait_for_v2_renderer()
+        return
+    try:
+        pitv_tvui.render(state, log_fn=log)
+        _mark_v2_render_success()
+    except Exception as exc:
+        _handle_v2_render_error(exc)
+
+
+def _draw_text_page(stdscr, lines, footer="BACK  RETURN TO PiTV") -> None:
+    """Classic (Version 1) text page for the AirPlay screens."""
+    stdscr.erase()
+    max_y, max_x = stdscr.getmaxyx()
+    attr = curses.color_pair(2) | curses.A_BOLD
+    width = max(8, max_x - 4)
+    wrapped = []
+    for line in lines:
+        wrapped.extend([line[i:i + width] for i in range(0, max(1, len(line)), width)] or [""])
+    start_y = max(0, (max_y - len(wrapped)) // 2)
+    for n, line in enumerate(wrapped):
+        x = max(0, (max_x - len(line)) // 2)
+        try:
+            stdscr.addstr(start_y + n, x, line[:max_x - x], attr)
+        except curses.error:
+            pass
+    try:
+        stdscr.addstr(max_y - 1, 0, footer.center(max_x - 1), curses.A_DIM)
+    except curses.error:
+        pass
+    stdscr.refresh()
+
+
+def _receiver_wants_exit(stdscr) -> bool:
+    """Consume pending input; True when the viewer pressed BACK or HOME."""
+    wants_exit = False
+    while input_queue:
+        command = input_queue.pop(0)
+        if command in ("BACK", "HOME"):
+            wants_exit = True
+    try:
+        ch = stdscr.getch()
+        if ch in (27, ord("q"), ord("b"), ord("B")):
+            wants_exit = True
+    except curses.error:
+        pass
+    return wants_exit
+
+
+# ── Stream Music: Shairport Sync AirPlay 2 speaker ──────────────────
+
+def run_music(stdscr):
     """
-    AirPlay music receiver and status screen.
+    AirPlay 2 speaker and its now-playing screen.
 
-    Prefer Shairport Sync's AirPlay 2 receiver to support Buffered Audio when
-    the source selects it. Keep UxPlay as a fallback for compatibility. Both
-    receivers send audio only here; PiTV keeps rendering its own music screen.
-
-    Shairport Sync sends metadata through a FIFO. UxPlay writes:
-      - `-dacp` file: transient while an AirPlay client is connected.
-      - `-md` file: current audio metadata supplied by the client.
+    Shairport Sync (built by deploy.sh with AirPlay 2 + metadata-pipe support,
+    timed by the nqptp service) is the only backend. There is intentionally no
+    UxPlay fallback any more: UxPlay always advertises video, which is what
+    made PiTV appear under Screen Mirroring while in Stream Music.
     """
     global controller_mode
     if UI_VERSION == "2" and GRAPHIC_UI_AVAILABLE and pitv_tvui is not None:
         pitv_tvui.suspend_carousel()
-    UXPLAY_LOG = "/tmp/uxplay.log"
-    MUSIC_DACP = "/tmp/pitv-uxplay-dacp"
-    MUSIC_META = "/tmp/pitv-uxplay-metadata"
+
     SHAIRPORT_LOG = "/tmp/shairport-sync.log"
-    SHAIRPORT_META_PIPE = "/tmp/pitv-shairport-metadata"
+    META_PIPE = "/tmp/pitv-shairport-metadata"
 
-    def _cleanup_files():
-        for path in (MUSIC_DACP, MUSIC_META, SHAIRPORT_META_PIPE):
-            try:
-                os.remove(path)
-            except FileNotFoundError:
-                pass
-            except OSError:
-                pass
-
-    def _device_name():
-        try:
-            with open(UXPLAY_LOG, "r", encoding="utf-8", errors="replace") as f:
-                data = f.read()
-        except OSError:
-            return ""
-
-        # UxPlay's debug log contains several `name` fields. The later
-        # ones belong to AirPlay's internal timestampInfo streams (e.g.
-        # `EmEnc`, `SubSu`, etc.), not the device. The first client
-        # `name` in the /info request is the actual AirPlay device name.
-        matches = re.findall(
-            r"<key>name</key>\s*<string>(.*?)</string>",
-            data,
-            flags=re.DOTALL,
-        )
-        for match in matches:
-            name = html.unescape(match).strip()
-            if name and name not in {"EmEnc", "SubSu", "BePxT", "AfPxT", "BefEn"}:
-                return name
-
-        return ""
-
-    def _metadata():
-        try:
-            with open(MUSIC_META, "r", encoding="utf-8", errors="replace") as f:
-                lines = [ln.strip() for ln in f if ln.strip()]
-        except OSError:
-            return "", ""
-
-        values = {}
-        for line in lines:
-            m = re.match(r"^([^:=]+?)\s*[:=]\s*(.*)$", line)
-            if not m:
-                continue
-            key = m.group(1).strip().casefold()
-            value = html.unescape(m.group(2).strip())
-            if value:
-                values[key] = value
-
-        title = values.get("title", "") or values.get("track", "") or values.get("name", "")
-        artist = values.get("artist", "") or values.get("artistname", "")
-
-        # A few clients/plugins can use a slightly different label. Keep a
-        # useful fallback rather than showing an empty playing state.
-        if not title:
-            for line in lines:
-                if line.casefold().startswith("title "):
-                    title = line.split(" ", 1)[1].strip()
-                    break
-
-        return title, artist
-
-    # Prefer Shairport Sync's AirPlay 2 receiver when the deployment has
-    # installed it. Its Buffered Audio support can start much sooner than
-    # UxPlay's legacy realtime/ALAC audio path; the sender still chooses which
-    # AirPlay stream type to use. UxPlay remains the safe fallback.
-    backend = "uxplay"
-    metadata_stop = None
+    state = {"connected": False, "device": "", "title": "", "artist": ""}
+    state_lock = threading.Lock()
+    stop_event = threading.Event()
     metadata_thread = None
     metadata_fd = None
-    shairport_state = {
-        "connected": False,
-        "device": "",
-        "title": "",
-        "artist": "",
-    }
-    shairport_state_lock = threading.Lock()
+    proc = None
+    logf = None
+    controller_mode_backup = controller_mode
+    last_drawn = None
 
-    def _read_shairport_metadata(fd, stop_event):
+    def _read_metadata(fd):
         import base64
         import select
         import xml.etree.ElementTree as ET
@@ -3253,40 +3319,36 @@ def run_mirror(stdscr):
             except (ValueError, UnicodeError):
                 return ""
 
-        def _consume_item(raw_item):
+        def _consume(raw_item):
             try:
                 root = ET.fromstring(raw_item)
                 item_type = _decode_hex(root.findtext("type", ""))
                 code = _decode_hex(root.findtext("code", ""))
-                encoded_data = root.findtext("data", "") or ""
-                data = base64.b64decode(encoded_data).decode("utf-8", errors="replace").strip()
+                data = base64.b64decode(root.findtext("data", "") or "").decode(
+                    "utf-8", errors="replace").strip()
             except Exception:
                 return
-
-            with shairport_state_lock:
+            with state_lock:
                 if item_type == "core":
                     if code == "minm":
-                        shairport_state["title"] = data
+                        state["title"] = data
                     elif code == "asar":
-                        shairport_state["artist"] = data
+                        state["artist"] = data
                 elif item_type == "ssnc":
                     if code == "snam":
-                        shairport_state["device"] = data
-                        shairport_state["connected"] = True
+                        state["device"] = data
+                        state["connected"] = True
                     elif code in ("conn", "clip", "pbeg", "prsm"):
-                        shairport_state["connected"] = True
+                        state["connected"] = True
                         if code == "pbeg":
-                            shairport_state["title"] = ""
-                            shairport_state["artist"] = ""
+                            state["title"] = ""
+                            state["artist"] = ""
                     elif code == "disc":
-                        shairport_state["connected"] = False
-                        shairport_state["device"] = ""
-                        shairport_state["title"] = ""
-                        shairport_state["artist"] = ""
+                        state.update(connected=False, device="", title="", artist="")
 
         while not stop_event.is_set():
             try:
-                readable, _, _ = select.select([fd], [], [], 0.2)
+                readable, _, _ = select.select([fd], [], [], 0.25)
             except (OSError, ValueError):
                 return
             if not readable:
@@ -3300,27 +3362,110 @@ def run_mirror(stdscr):
             if not chunk:
                 time.sleep(0.05)
                 continue
-
             pending += chunk
             while True:
                 start = pending.find(b"<item>")
                 if start < 0:
-                    # Keep only enough trailing bytes to detect a split opener.
-                    pending = pending[-8:]
+                    pending = pending[-8:]   # keep a possibly split opener
                     break
-                if start:
-                    pending = pending[start:]
+                pending = pending[start:]
                 end = pending.find(b"</item>")
                 if end < 0:
                     break
                 item = pending[:end + len(b"</item>")]
                 pending = pending[end + len(b"</item>"):]
-                _consume_item(item)
+                _consume(item)
 
-    def _stop_shairport_metadata_reader():
-        nonlocal metadata_stop, metadata_thread, metadata_fd
-        if metadata_stop is not None:
-            metadata_stop.set()
+    def _draw(error=""):
+        nonlocal last_drawn
+        with state_lock:
+            snapshot = (bool(state["connected"]), state["device"], state["title"],
+                        state["artist"], error)
+        if snapshot == last_drawn:
+            return
+        last_drawn = snapshot
+        connected, device, title, artist, error = snapshot
+        if UI_VERSION == "2":
+            _render_v2_view({
+                "view": "MUSIC",
+                "music_connected": connected,
+                "music_device": device,
+                "music_title": title,
+                "music_artist": artist,
+                "music_error": error,
+            })
+            return
+        if error:
+            lines = ["STREAM MUSIC", "", error]
+        elif not connected:
+            lines = ["STREAM MUSIC", "",
+                     "Choose PiTV as the speaker in your device's AirPlay menu."]
+        elif title:
+            lines = ["STREAM MUSIC", "", title] + ([artist] if artist else [])
+        else:
+            lines = ["STREAM MUSIC", "", f"{device or 'Device'} is connected.",
+                     "Start playing audio."]
+        _draw_text_page(stdscr, lines)
+
+    def _wait_for_exit_after_error(message):
+        log(f"Music receiver: {message}")
+        _draw(message)
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline and not _receiver_wants_exit(stdscr):
+            time.sleep(0.1)
+
+    _remove_quietly(META_PIPE)
+    try:
+        stdscr.nodelay(True)
+        controller_mode = "MENU"
+        shairport_bin = resolve_binary("shairport-sync")
+        if not shairport_bin:
+            _wait_for_exit_after_error(
+                "Shairport Sync is not installed. Run ./deploy.sh to install it.")
+            return
+
+        os.mkfifo(META_PIPE, 0o600)
+        # Holding both FIFO ends open avoids an EOF spin before a sender connects.
+        metadata_fd = os.open(META_PIPE, os.O_RDWR | os.O_NONBLOCK)
+        metadata_thread = threading.Thread(
+            target=_read_metadata, args=(metadata_fd,),
+            name="pitv-shairport-metadata", daemon=True)
+        metadata_thread.start()
+
+        logf = open(SHAIRPORT_LOG, "w", encoding="utf-8")
+        command = _receiver_priority_prefix() + [
+            shairport_bin,
+            "-a", AIRPLAY_NAME,
+            "--service-type=airplay2",
+            "-o", "alsa",
+            "-M",
+            f"--metadata-pipename={META_PIPE}",
+        ]
+        proc = subprocess.Popen(command, stdout=logf, stderr=subprocess.STDOUT)
+        log("Music receiver: Shairport Sync AirPlay 2 speaker started"
+            + (f" (nice {RECEIVER_NICE})" if command[0].endswith("nice") else ""))
+
+        _draw()
+        while True:
+            if _receiver_wants_exit(stdscr):
+                break
+            if proc.poll() is not None:
+                code = proc.returncode
+                proc = None
+                _wait_for_exit_after_error(
+                    f"The AirPlay speaker stopped (exit {code}). "
+                    "Check that the nqptp service is running; log: /tmp/shairport-sync.log")
+                break
+            _draw()
+            time.sleep(0.15)
+    except Exception as exc:
+        log(f"ERROR in music receiver: {type(exc).__name__}: {exc}")
+    finally:
+        controller_mode = controller_mode_backup
+        input_queue.clear()
+        _stop_process(proc)
+        _close_quietly(logf)
+        stop_event.set()
         if metadata_thread is not None:
             metadata_thread.join(timeout=1.0)
         if metadata_fd is not None:
@@ -3328,300 +3473,342 @@ def run_mirror(stdscr):
                 os.close(metadata_fd)
             except OSError:
                 pass
-        metadata_stop = None
-        metadata_thread = None
-        metadata_fd = None
-        try:
-            os.remove(SHAIRPORT_META_PIPE)
-        except FileNotFoundError:
-            pass
-        except OSError:
-            pass
-
-    def _start_shairport():
-        nonlocal proc, logf, backend, metadata_stop, metadata_thread, metadata_fd
-        shairport_bin = resolve_binary("shairport-sync")
-        if not shairport_bin:
-            return False
-
-        try:
-            os.mkfifo(SHAIRPORT_META_PIPE, 0o600)
-            # Opening both FIFO ends prevents EOF spin before the receiver
-            # connects, while keeping reads non-blocking.
-            metadata_fd = os.open(
-                SHAIRPORT_META_PIPE, os.O_RDWR | os.O_NONBLOCK
-            )
-            metadata_stop = threading.Event()
-            metadata_thread = threading.Thread(
-                target=_read_shairport_metadata,
-                args=(metadata_fd, metadata_stop),
-                name="pitv-shairport-metadata",
-                daemon=True,
-            )
-            metadata_thread.start()
-            logf = open(SHAIRPORT_LOG, "w", encoding="utf-8")
-            proc = subprocess.Popen(
-                [
-                    shairport_bin,
-                    "-a", "PiTV",
-                    "--service-type=airplay2",
-                    "-o", "alsa",
-                    "-M",
-                    f"--metadata-pipename={SHAIRPORT_META_PIPE}",
-                ],
-                stdout=logf,
-                stderr=subprocess.STDOUT,
-            )
-
-            # Catch missing AirPlay 2/NQPTP support immediately and fall back
-            # instead of leaving Stream Music in a non-functional state.
-            deadline = time.monotonic() + 0.8
-            while time.monotonic() < deadline and proc.poll() is None:
-                time.sleep(0.05)
-            if proc.poll() is not None:
-                log(
-                    "Shairport Sync failed during startup "
-                    f"(exit={proc.returncode}); falling back to UxPlay."
-                )
-                proc = None
-                if logf not in (None, subprocess.DEVNULL):
-                    try:
-                        logf.close()
-                    except OSError:
-                        pass
-                logf = None
-                _stop_shairport_metadata_reader()
-                return False
-
-            backend = "shairport"
-            log("Music receiver: using Shairport Sync AirPlay 2 backend")
-            return True
-        except Exception as exc:
-            log(
-                "Shairport Sync could not start; falling back to UxPlay: "
-                f"{type(exc).__name__}: {exc}"
-            )
-            if proc is not None and proc.poll() is None:
-                try:
-                    proc.terminate()
-                    proc.wait(timeout=2)
-                except Exception:
-                    try:
-                        proc.kill()
-                    except OSError:
-                        pass
-            proc = None
-            if logf not in (None, subprocess.DEVNULL):
-                try:
-                    logf.close()
-                except OSError:
-                    pass
-            logf = None
-            _stop_shairport_metadata_reader()
-            return False
-
-    def _start_uxplay():
-        nonlocal proc, logf, backend
-        uxplay_bin = resolve_binary("uxplay")
-        if not uxplay_bin:
-            show_message(
-                stdscr,
-                ["AIRPLAY RECEIVER NOT INSTALLED", "",
-                 "Neither Shairport Sync nor UxPlay could be started."],
-                color_pair=1,
-                duration=5.0,
-            )
-            return False
-
-        logf = open(UXPLAY_LOG, "w", encoding="utf-8")
-        log("Music receiver: starting UxPlay audio-only fallback")
-        proc = subprocess.Popen(
-            [
-                "stdbuf", "-oL", "-eL",
-                uxplay_bin,
-                "-n", "PiTV",
-                "-nh",
-                "-vs", "0",
-                "-vsync",
-                "-async", "no",
-                "-md", MUSIC_META,
-                "-dacp", MUSIC_DACP,
-                "-d", "1",
-            ],
-            stdout=logf,
-            stderr=subprocess.STDOUT,
-        )
-        backend = "uxplay"
-        return True
-
-    graphic_music_active = (
-        UI_VERSION == "2"
-        and GRAPHIC_UI_AVAILABLE
-        and not _GRAPHIC_UI_FAILED
-        and pitv_tvui is not None
-    )
-    fallback_cleared = False
-
-    def _draw(stdscr, connected, device, title, artist):
-        nonlocal graphic_music_active, fallback_cleared
-
-        if UI_VERSION == "2":
-            if not _ensure_v2_renderer():
-                _wait_for_v2_renderer()
-                return
-            try:
-                pitv_tvui.render({
-                    "view": "MUSIC",
-                    "music_connected": bool(connected),
-                    "music_device": str(device or ""),
-                    "music_title": str(title or ""),
-                    "music_artist": str(artist or ""),
-                }, log_fn=log)
-                _mark_v2_render_success()
-            except Exception as exc:
-                _handle_v2_render_error(exc)
-            return
-
-        if graphic_music_active:
-            try:
-                pitv_tvui.render({
-                    "view": "MUSIC",
-                    "music_connected": bool(connected),
-                    "music_device": str(device or ""),
-                    "music_title": str(title or ""),
-                    "music_artist": str(artist or ""),
-                }, log_fn=log)
-                return
-            except Exception as exc:
-                graphic_music_active = False
-                log(f"Version 1 Stream Music renderer failed: {exc!r}")
-
-        # This text-only presentation is retained for classic Version 1 only.
-        # text can never sit on top of the previous graphical home screen.
-        if UI_VERSION == "2" and not fallback_cleared:
-            try:
-                pitv_framebuffer.clear_framebuffer()
-            except Exception:
-                pass
-            fallback_cleared = True
-
-        stdscr.erase()
-        max_y, max_x = stdscr.getmaxyx()
-        attr = curses.color_pair(2) | curses.A_BOLD
-        if not connected:
-            lines = ["STREAM MUSIC", "", "Connect to PiTV from your device's AirPlay menu."]
-        elif title:
-            lines = ["STREAM MUSIC", "", title, artist] if artist else ["STREAM MUSIC", "", title]
-        else:
-            lines = ["STREAM MUSIC", "", f"{device or 'Device'} is connected.", "Start playing audio."]
-        width = max(8, max_x - 4)
-        wrapped = []
-        for line in lines:
-            if len(line) <= width:
-                wrapped.append(line)
-            else:
-                wrapped.extend([line[i:i + width] for i in range(0, len(line), width)])
-        start_y = max(0, (max_y - len(wrapped)) // 2)
-        for n, line in enumerate(wrapped):
-            x = max(0, (max_x - len(line)) // 2)
-            try:
-                stdscr.addstr(start_y + n, x, line[:max_x - x], attr)
-            except curses.error:
-                pass
-        try:
-            stdscr.addstr(max_y - 1, 0, "BACK  RETURN TO PiTV".center(max_x - 1), curses.A_DIM)
-        except curses.error:
-            pass
-        stdscr.refresh()
-
-    _cleanup_files()
-    controller_mode_backup = controller_mode
-    proc = None
-    logf = None
-    stopped_by_user = False
-
-    try:
-        if not _start_shairport():
-            _cleanup_files()
-            if not _start_uxplay():
-                return
-
-        stdscr.nodelay(True)
-        controller_mode = "MENU"
-        _draw(stdscr, False, "", "", "")
-
-        while True:
-            command = None
-            while input_queue:
-                command = input_queue.pop(0)
-                if command in ("BACK", "HOME"):
-                    stopped_by_user = True
-                    break
-
-            if stopped_by_user:
-                break
-
-            if proc.poll() is not None:
-                log(f"Music receiver: {backend} exited with code {proc.returncode}")
-                proc = None
-                _draw(stdscr, False, "", "", "")
-                time.sleep(1)
-                break
-
-            try:
-                ch = stdscr.getch()
-                if ch in (27, ord("q"), ord("b"), ord("B")):
-                    stopped_by_user = True
-                    break
-            except curses.error:
-                pass
-
-            if backend == "shairport":
-                with shairport_state_lock:
-                    connected = bool(shairport_state["connected"])
-                    device = str(shairport_state["device"])
-                    title = str(shairport_state["title"])
-                    artist = str(shairport_state["artist"])
-            else:
-                connected = os.path.exists(MUSIC_DACP)
-                device = _device_name() if connected else ""
-                title, artist = _metadata() if connected else ("", "")
-            _draw(stdscr, connected, device, title, artist)
-            time.sleep(0.20)
-
-    except Exception as e:
-        log(f"ERROR starting music receiver: {e}")
-    finally:
-        controller_mode = controller_mode_backup
-        input_queue.clear()
-        if proc is not None and proc.poll() is None:
-            try:
-                proc.terminate()
-                proc.wait(timeout=2)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-            except OSError:
-                pass
-        if logf not in (None, subprocess.DEVNULL):
-            try:
-                logf.close()
-            except OSError:
-                pass
-        _stop_shairport_metadata_reader()
-        _cleanup_files()
-        # Return to the main menu's non-blocking input mode. Leaving nodelay
-        # disabled makes the main loop appear frozen until another key arrives.
+        _remove_quietly(META_PIPE)
+        # The main loop relies on non-blocking input; never leave it blocking.
         stdscr.nodelay(True)
         stdscr.clear()
-        if not graphic_music_active:
-            stdscr.refresh()
-        else:
+        if UI_VERSION == "2" and pitv_tvui is not None:
             try:
                 pitv_tvui.reset_cache()
             except Exception:
                 pass
+        else:
+            stdscr.refresh()
         log("Music receiver: stopped")
 
+
+# ── Screen Mirror: UxPlay with hardware video output ────────────────
+
+def _mirror_output_setting() -> str:
+    try:
+        value = str(pitv_state.read_value("MIRROR_OUTPUT", "auto")).strip().lower()
+    except Exception:
+        value = "auto"
+    return value if value in MIRROR_OUTPUTS else "auto"
+
+
+def _mirror_has_hw_decoder() -> bool:
+    """True when GStreamer can use the Pi's Broadcom V4L2 H.264 decoder."""
+    global _mirror_hw_decoder
+    if _mirror_hw_decoder is None:
+        try:
+            _mirror_hw_decoder = subprocess.run(
+                ["gst-inspect-1.0", "v4l2h264dec"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                timeout=15, check=False,
+            ).returncode == 0
+        except (OSError, subprocess.TimeoutExpired):
+            _mirror_hw_decoder = False
+    return bool(_mirror_hw_decoder)
+
+
+def _mirror_device_id() -> str:
+    """A stable, locally administered MAC used as UxPlay's AirPlay device ID.
+
+    Shairport Sync identifies itself with the Pi's real MAC. Giving UxPlay a
+    different (but stable) ID stops iOS merging the speaker and the mirroring
+    receiver into one cached device.
+    """
+    import hashlib
+    seed = ""
+    for path in ("/etc/machine-id", "/var/lib/dbus/machine-id"):
+        try:
+            with open(path, "r", encoding="ascii") as f:
+                seed = f.read().strip()
+            if seed:
+                break
+        except OSError:
+            continue
+    digest = bytearray(hashlib.sha256(("pitv-mirror:" + (seed or "pitv")).encode()).digest()[:6])
+    digest[0] = (digest[0] & 0xFC) | 0x02   # unicast, locally administered
+    return ":".join(f"{b:02x}" for b in digest)
+
+
+def _mirror_uxplay_args(output: str, hw_decoder: bool, screen_size: tuple) -> list:
+    """Build UxPlay's arguments for one video output path.
+
+    kms   – the decoded frames go straight to a hardware display plane
+            (zero-copy). kmssink fits each frame inside the screen at its own
+            aspect ratio and re-fits it whenever the phone rotates and the
+            stream changes shape. No mode switch, no fixed rectangle.
+    fbdev – compatibility path for systems without a usable KMS plane. The
+            frame is padded (not stretched) into a fixed 16:9 box, so a
+            rotation can never leave stale edges, then the Pi's ISP scales
+            and colour-converts it to the framebuffer in hardware.
+    """
+    box_w, box_h = MIRROR_SIZE
+    screen_w, screen_h = screen_size
+    args = [
+        "-n", AIRPLAY_NAME, "-nh",
+        "-m", _mirror_device_id(),
+        "-s", f"{box_w}x{box_h}",
+        "-fps", str(MIRROR_FPS_KMS if output == "kms" else MIRROR_FPS_FBDEV),
+        # Show audio and video as soon as they arrive: lowest latency and the
+        # least work for the Zero 2 W. Both paths are near-real-time anyway.
+        "-vsync", "no",
+        # Never insert UxPlay's optional full-frame RGB conversion: on a Zero
+        # 2 W that would be an expensive CPU copy of every frame.
+        "-srgb", "no",
+        "-reset", "5",
+        "-nofreeze",
+        "-nohold",
+        "-dacp", MIRROR_DACP,
+    ]
+    if output == "kms":
+        if hw_decoder:
+            args += ["-v4l2", "-bt709"]
+        args += ["-vs", "kmssink driver-name=vc4"]
+        return args
+
+    letterbox = (
+        "videoconvert ! videobox autocrop=true ! "
+        f"video/x-raw,format=I420,width={box_w},height={box_h},pixel-aspect-ratio=1/1"
+    )
+    if hw_decoder:
+        args += ["-vd", "v4l2h264dec", "-bt709",
+                 "-vc", f"{letterbox} ! v4l2convert ! "
+                        f"video/x-raw,width={screen_w},height={screen_h}"]
+    else:
+        # Software decode is a last resort; keep the picture at 720p and let
+        # fbdevsink centre it rather than scaling on the CPU.
+        args += ["-avdec", "-vc", f"{letterbox} ! videoconvert"]
+    args += ["-vs", "fbdevsink device=/dev/fb0"]
+    return args
+
+
+def run_screen_mirror(stdscr):
+    """
+    AirPlay Screen Mirroring via UxPlay.
+
+    The PiTV waiting page is shown until the phone starts sending video. Then
+    the framebuffer is blanked (so the borders around the phone are black) and
+    the menu stops drawing entirely; the decoder and display hardware do the
+    work. Disconnecting returns to the waiting page; BACK/HOME stops.
+    """
+    global controller_mode, _mirror_kms_failed
+    if UI_VERSION == "2" and GRAPHIC_UI_AVAILABLE and pitv_tvui is not None:
+        pitv_tvui.suspend_carousel()
+
+    controller_mode_backup = controller_mode
+    proc = None
+    logf = None
+    log_pos = 0
+    status = "waiting"          # waiting | connecting | streaming | error
+    device = ""
+    message = ""
+    output = "kms"
+    dacp_seen = False
+    started_at = 0.0
+    last_drawn = None
+
+    def _choose_output():
+        setting = _mirror_output_setting()
+        if setting in ("kms", "fbdev"):
+            return setting
+        return "fbdev" if _mirror_kms_failed else "kms"
+
+    def _start(selected):
+        nonlocal proc, logf, log_pos, output, dacp_seen, started_at
+        output = selected
+        screen = (1920, 1080)
+        try:
+            geometry = pitv_framebuffer.blank_for_external_video()
+            screen = (int(geometry["width"]), int(geometry["height"]))
+        except Exception as exc:
+            log(f"Mirror: could not read framebuffer geometry: {type(exc).__name__}: {exc}")
+        hw = _mirror_has_hw_decoder()
+        _remove_quietly(MIRROR_DACP)
+        logf = open(MIRROR_LOG, "w", encoding="utf-8")
+        log_pos = 0
+        dacp_seen = False
+        command = (_receiver_priority_prefix()
+                   + ["stdbuf", "-oL", "-eL", uxplay_bin]
+                   + _mirror_uxplay_args(output, hw, screen))
+        proc = subprocess.Popen(command, stdout=logf, stderr=subprocess.STDOUT)
+        started_at = time.monotonic()
+        log(f"Mirror: UxPlay started; output={output}; "
+            f"decoder={'V4L2 hardware' if hw else 'software'}; "
+            f"stream box {MIRROR_SIZE[0]}x{MIRROR_SIZE[1]}; screen {screen[0]}x{screen[1]}")
+
+    def _stop():
+        nonlocal proc, logf
+        _stop_process(proc)
+        proc = None
+        _close_quietly(logf)
+        logf = None
+        _remove_quietly(MIRROR_DACP)
+
+    def _new_log_lines():
+        nonlocal log_pos
+        try:
+            with open(MIRROR_LOG, "r", encoding="utf-8", errors="replace") as f:
+                f.seek(log_pos)
+                data = f.read(65536)
+                log_pos = f.tell()
+        except OSError:
+            return []
+        return data.splitlines()
+
+    def _draw():
+        nonlocal last_drawn
+        snapshot = (status, device, message)
+        if snapshot == last_drawn or status == "streaming":
+            return
+        last_drawn = snapshot
+        if UI_VERSION == "2":
+            _render_v2_view({
+                "view": "SCREEN_MIRROR",
+                "mirror_status": status,
+                "mirror_device": device,
+                "mirror_name": AIRPLAY_NAME,
+                "mirror_message": message,
+            })
+            return
+        if status == "connecting":
+            lines = ["SCREEN MIRROR", "", f"{device or 'Your device'} is connecting..."]
+        elif status == "error":
+            lines = ["SCREEN MIRROR", "", message or "Screen mirroring stopped."]
+        else:
+            lines = ["SCREEN MIRROR", "",
+                     f"Control Centre > Screen Mirroring > {AIRPLAY_NAME}"]
+            if message:
+                lines += ["", message]
+        _draw_text_page(stdscr, lines, "BACK  STOP MIRRORING")
+
+    def _begin_streaming():
+        nonlocal status, last_drawn, message
+        status = "streaming"
+        message = ""
+        last_drawn = None
+        # Black, page-0 framebuffer underneath the video: the letterbox
+        # borders are black and fbdevsink writes to the visible page.
+        try:
+            pitv_framebuffer.blank_for_external_video()
+        except Exception as exc:
+            log(f"Mirror: could not blank framebuffer: {type(exc).__name__}: {exc}")
+        log(f"Mirror: streaming from {device or 'client'} via {output}")
+
+    def _back_to_waiting(reason):
+        nonlocal status, device, last_drawn
+        if status == "streaming" and UI_VERSION == "2" and pitv_tvui is not None:
+            try:
+                pitv_tvui.reset_cache()
+            except Exception:
+                pass
+        if status != "waiting":
+            log(f"Mirror: {reason}")
+        status = "waiting"
+        device = ""
+        last_drawn = None
+
+    def _fall_back_to_fbdev(reason):
+        nonlocal status, message, last_drawn
+        global _mirror_kms_failed
+        _mirror_kms_failed = True
+        log(f"Mirror: KMS output failed ({reason}); switching to framebuffer output")
+        _stop()
+        _back_to_waiting("restarting receiver")
+        message = "Switched to compatibility video output: choose PiTV again on your device."
+        _start("fbdev")
+        last_drawn = None
+
+    uxplay_bin = resolve_binary("uxplay")
+    try:
+        stdscr.nodelay(True)
+        controller_mode = "MENU"
+        if not uxplay_bin:
+            status, message = "error", "UxPlay is not installed. Run ./deploy.sh to install it."
+            log("Mirror: " + message)
+            _draw()
+            deadline = time.monotonic() + 8
+            while time.monotonic() < deadline and not _receiver_wants_exit(stdscr):
+                time.sleep(0.1)
+            return
+
+        _start(_choose_output())
+        _draw()
+
+        while True:
+            if _receiver_wants_exit(stdscr):
+                break
+
+            if proc.poll() is not None:
+                code = proc.returncode
+                log(f"Mirror: UxPlay exited with code {code} (output={output})")
+                early = time.monotonic() - started_at < 20
+                if output == "kms" and _mirror_output_setting() == "auto" and (early or status == "streaming"):
+                    _fall_back_to_fbdev(f"UxPlay exit {code}")
+                    continue
+                _stop()
+                status, message, last_drawn = "error", f"The receiver exited (code {code}).", None
+                _draw()
+                deadline = time.monotonic() + 8
+                while time.monotonic() < deadline and not _receiver_wants_exit(stdscr):
+                    time.sleep(0.1)
+                break
+
+            restart = None
+            for line in _new_log_lines():
+                match = re.search(r"connection request from (.*?) \((.*?)\) with deviceID", line)
+                if match:
+                    device = match.group(1).strip()
+                    if status != "streaming":
+                        status = "connecting"
+                        message = ""
+                elif "Begin streaming to GStreamer video pipeline" in line:
+                    if status != "streaming":
+                        _begin_streaming()
+                elif "GStreamer error (video)" in line:
+                    log("Mirror: " + line.strip()[:200])
+                    if output == "kms" and _mirror_output_setting() == "auto":
+                        restart = line.strip()
+                elif "lost connection with client" in line:
+                    _back_to_waiting("client connection lost")
+            if restart:
+                _fall_back_to_fbdev(restart[:120])
+                continue
+
+            # UxPlay writes the DACP file while a client is connected and
+            # removes it when the last connection closes (phone stopped).
+            if os.path.exists(MIRROR_DACP):
+                dacp_seen = True
+            elif dacp_seen:
+                dacp_seen = False
+                _back_to_waiting("client disconnected")
+
+            _draw()
+            # Nothing else to do while video plays; poll lightly.
+            time.sleep(0.25 if status == "streaming" else 0.12)
+    except Exception as exc:
+        log(f"ERROR in screen mirror: {type(exc).__name__}: {exc}")
+    finally:
+        controller_mode = controller_mode_backup
+        input_queue.clear()
+        _stop()
+        stdscr.nodelay(True)
+        stdscr.clear()
+        if UI_VERSION == "2" and pitv_tvui is not None:
+            try:
+                pitv_framebuffer.clear_framebuffer()
+            except Exception:
+                pass
+            try:
+                pitv_tvui.reset_cache()
+            except Exception:
+                pass
+        else:
+            stdscr.refresh()
+        log("Mirror: stopped")
 
 
 # ─────────────────────────────────────────────────────────────────────
@@ -3797,7 +3984,8 @@ MODERN_HOME_ITEMS = [
     ("FIRE", "SCREENSAVER", "A live, animated text-fire effect."),
     ("CLOCK + STARS", "AMBIENT", "A large clock over a moving starfield."),
     ("MATRIX RAIN", "AMBIENT", "A flowing green-code screensaver."),
-    ("STREAM MUSIC", "AIRPLAY", "Stream audio from an Apple device."),
+    ("STREAM MUSIC", "AIRPLAY", "Use PiTV as an AirPlay speaker."),
+    ("SCREEN MIRROR", "AIRPLAY", "Mirror an iPhone or iPad screen."),
     ("GAMES", "LIBRARY", "Open the full PIN-protected games library."),
 ]
 
@@ -5381,8 +5569,12 @@ def _settings_safe_submit_input():
 def _activate_home_selection(stdscr):
     global current_view
     _label, art_type, art_key = ART_OPTIONS[selected_art_idx]
-    if art_key == "MIRROR":
-        run_mirror(stdscr)
+    if art_key == "MUSIC":
+        run_music(stdscr)
+        _reset_graphic_ui_cache()
+        current_view = "MENU"
+    elif art_key == "MIRROR":
+        run_screen_mirror(stdscr)
         _reset_graphic_ui_cache()
         current_view = "MENU"
     elif art_key == "GAMES":
@@ -5692,8 +5884,11 @@ def main(stdscr):
                         gc = GAME_KEYS.get(game_key)
                         if gc: run_game(stdscr, gc)
                     current_view = "MENU"
-                elif art_key == "MIRROR":
-                    run_mirror(stdscr)
+                elif art_key == "MUSIC":
+                    run_music(stdscr)
+                    current_view = "MENU"
+                elif art_key in ("MIRROR", "SCREENMIRROR"):
+                    run_screen_mirror(stdscr)
                     current_view = "MENU"
                 elif art_key == "GAMES":
                     current_view = "GAMES_MENU"
@@ -5753,7 +5948,8 @@ def main(stdscr):
                             selected_recent_idx = min(len(recent_items)-1, selected_recent_idx+1)
                         elif cmd == "UP":
                             home_focus = "shortcuts"
-                            selected_art_idx = 4
+                            # The last shortcut (Games) sits above Recently Played.
+                            selected_art_idx = len(ART_OPTIONS) - 1
                         elif cmd == "SELECT" and recent_items:
                             selected_recent_idx = max(
                                 0, min(selected_recent_idx, len(recent_items)-1)

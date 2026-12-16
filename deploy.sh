@@ -67,7 +67,9 @@ if [ -f "$CONFIG" ]; then
 fi
 
 # Pi Zero 2 W screen mirroring is dramatically faster with the Broadcom
-# H.264 decoder. UxPlay uses GStreamer's v4l2h264dec/v4l2convert for this.
+# H.264 decoder. UxPlay uses GStreamer's v4l2h264dec/v4l2convert for this,
+# kmssink (plugins-bad) for the hardware display plane, and videobox
+# (plugins-good) + fbdevsink (plugins-bad) for the compatibility path.
 echo "Checking PiTV AirPlay framebuffer + hardware-decoding support..."
 if command -v apt-get >/dev/null 2>&1; then
     if sudo apt-get update -qq && sudo apt-get install -y         gstreamer1.0-tools         gstreamer1.0-plugins-good         gstreamer1.0-plugins-bad         gstreamer1.0-libav >/dev/null; then
@@ -270,9 +272,10 @@ sudo usermod -aG pitv "$PITV_USER" 2>/dev/null || true
 sudo systemctl stop pitv-menu.service pitv-guest.service pitv-admin.service 2>/dev/null || true
 PITV_SERVICES_STOPPED=1
 
-# ── Low-latency AirPlay 2 backend for Stream Music ──────────────────
-# UxPlay remains the fallback. Shairport Sync can negotiate AirPlay 2
-# Buffered Audio, which can start sooner than classic/realtime AirPlay audio.
+# ── AirPlay 2 speaker backend for Stream Music ──────────────────────
+# Stream Music uses Shairport Sync only, so PiTV is listed as a speaker and
+# never as a screen-mirroring target. UxPlay is used solely by Screen Mirror.
+# Shairport Sync can negotiate AirPlay 2 Buffered Audio.
 # NQPTP 1.2.9 (SMI v11) is the matching timing daemon required by Shairport
 # Sync 5.6.x. Build both only when the installed versions/features are missing.
 PITV_SOURCE_DIR="$(pwd)"

@@ -254,6 +254,7 @@ def _base_art(kind, w, h):
         "FIRE": ((31, 15, 39), (239, 74, 25), (255, 191, 64)),
         "CLOCK": ((6, 17, 54), (31, 77, 149), (171, 222, 255)),
         "MATRIX": ((2, 19, 27), (0, 93, 56), (61, 255, 141)),
+        "MUSIC": ((10, 22, 46), (22, 110, 128), (94, 240, 196)),
         "MIRROR": ((13, 14, 48), (50, 52, 180), (45, 220, 255)),
         "GAMES": ((13, 12, 52), (96, 37, 156), (255, 76, 173)),
         "IMPOSTER": ((14, 18, 43), (46, 55, 111), (248, 82, 141)),
@@ -968,7 +969,12 @@ def _draw_home(canvas, state):
     canvas.paste(strip, (0, 70))
 
     _label(d, (54, 370), "QUICK ACCESS", 12, MUTED, True)
-    tile_w, tile_h, tile_gap = 216, 83, 18
+    # Five shortcuts keep the original 216 px tiles; six or more shrink to fit
+    # between the 54 px page margins instead of running off the screen.
+    tile_h = 83
+    count = max(1, len(items))
+    tile_gap = 18 if count <= 5 else 14
+    tile_w = min(216, (WIDTH - 2 * 54 - (count - 1) * tile_gap) // count)
     total = len(items)*tile_w+(len(items)-1)*tile_gap
     x0 = (WIDTH-total)//2
     for idx, (title, art_key, _desc) in enumerate(items):
@@ -1035,7 +1041,8 @@ def warm_render_cache(home_items=None, carousel_games=None, recent_games=None):
             ("FIRE", "FIRE", "A live animated text-fire effect."),
             ("CLOCK + STARS", "CLOCK", "A large clock over a moving starfield."),
             ("MATRIX RAIN", "MATRIX", "A flowing green-code screensaver."),
-            ("STREAM MUSIC", "MIRROR", "Stream audio from an Apple device."),
+            ("STREAM MUSIC", "MUSIC", "Use PiTV as an AirPlay speaker."),
+            ("SCREEN MIRROR", "MIRROR", "Mirror an iPhone or iPad screen."),
             ("GAMES", "GAMES", "Open the games library."),
         ]
     if carousel_games is None:
@@ -1404,7 +1411,7 @@ def _draw_music(canvas, state):
     canvas.paste(logo, (46, 22), logo)
     _label(d, (86, 24), "PiTV", 23, WHITE, True)
     _label(d, (162, 29), "STREAM MUSIC", 14, (119, 190, 255), True)
-    status = "CONNECTED" if connected else "READY FOR AIRPLAY"
+    status = "CONNECTED" if connected else "AIRPLAY SPEAKER"
     status_fill = (17, 92, 94) if connected else (29, 58, 92)
     _pill(d, (1004, 20, 1234, 58), status, status_fill, WHITE, 12)
     d.line((40, 72, 1240, 72), fill=(35, 59, 94), width=1)
@@ -1422,11 +1429,17 @@ def _draw_music(canvas, state):
     icon_y = icon_box[1] + (100 - icon_size) // 2
     canvas.paste(airplay, (icon_x, icon_y), airplay)
 
-    if not connected:
+    error = str(state.get("music_error") or "").strip()
+    if error:
+        _label(d, (640, 307), "Stream Music is unavailable", 32, WHITE, True, anchor="mm")
+        _label(d, (640, 356), error[:84], 17, (187, 205, 231), anchor="mm")
+        if len(error) > 84:
+            _label(d, (640, 386), error[84:168], 17, (187, 205, 231), anchor="mm")
+    elif not connected:
         _label(d, (640, 307), "Ready to play music", 32, WHITE, True, anchor="mm")
-        _label(d, (640, 356), "Select PiTV from the AirPlay menu on your device.", 19,
+        _label(d, (640, 356), "Choose PiTV as the speaker in your device's AirPlay audio menu.", 19,
                (187, 205, 231), anchor="mm")
-        _label(d, (640, 394), "Your music will play through the TV audio system.",
+        _label(d, (640, 394), "PiTV appears as a speaker here; use Screen Mirror to show your screen.",
                16, MUTED, anchor="mm")
     elif title:
         _label(d, (640, 292), "NOW PLAYING", 13, (117, 195, 255), True, anchor="mm")
@@ -1446,6 +1459,64 @@ def _draw_music(canvas, state):
         _label(d, (640, 405), "Start playing audio on your device.", 16, MUTED, anchor="mm")
 
     _label(d, (640, 665), "BACK   RETURN TO PiTV", 14, MUTED, True, anchor="mm")
+
+
+def _draw_screen_mirror(canvas, state):
+    """Waiting/status page for AirPlay Screen Mirroring.
+
+    This page is only shown while no video is streaming. Once the phone starts
+    mirroring, tv_menu blanks the framebuffer and the hardware video plane is
+    drawn over it, so nothing here competes with the decoder for CPU time.
+    """
+    d = ImageDraw.Draw(canvas)
+    status = str(state.get("mirror_status") or "waiting")
+    device = str(state.get("mirror_device") or "").strip()
+    name = str(state.get("mirror_name") or "PiTV").strip() or "PiTV"
+    message = str(state.get("mirror_message") or "").strip()
+
+    logo = pitv_artwork.load_icon("monitor", size=30)
+    canvas.paste(logo, (46, 22), logo)
+    _label(d, (86, 24), "PiTV", 23, WHITE, True)
+    _label(d, (162, 29), "SCREEN MIRROR", 14, (119, 190, 255), True)
+    pill_text = {
+        "waiting": "READY TO MIRROR",
+        "connecting": "CONNECTING",
+        "error": "MIRRORING PROBLEM",
+    }.get(status, "READY TO MIRROR")
+    pill_fill = (17, 92, 94) if status == "connecting" else (
+        (112, 36, 52) if status == "error" else (29, 58, 92))
+    _pill(d, (1004, 20, 1234, 58), pill_text, pill_fill, WHITE, 12)
+    d.line((40, 72, 1240, 72), fill=(35, 59, 94), width=1)
+
+    d.rounded_rectangle((150, 108, 1130, 618), radius=30,
+                        fill=(10, 20, 43), outline=(39, 67, 108), width=2)
+    icon_box = (590, 145, 690, 245)
+    d.rounded_rectangle(icon_box, radius=24, fill=(16, 43, 78),
+                        outline=(41, 96, 151), width=2)
+    icon = pitv_artwork.load_icon("screen-share", size=64)
+    canvas.paste(icon, (icon_box[0] + 18, icon_box[1] + 18), icon)
+
+    if status == "error":
+        _label(d, (640, 307), "Screen mirroring stopped", 32, WHITE, True, anchor="mm")
+        _label(d, (640, 356), (message or "The AirPlay receiver exited unexpectedly.")[:80], 18,
+               (187, 205, 231), anchor="mm")
+        _label(d, (640, 394), "Details are in /tmp/uxplay.log.", 16, MUTED, anchor="mm")
+    elif status == "connecting":
+        who = device if len(device) <= 50 else device[:47].rstrip() + "..."
+        _label(d, (640, 307), "Starting the mirror", 32, WHITE, True, anchor="mm")
+        _label(d, (640, 356), who or "Your device is connecting", 19,
+               (187, 205, 231), anchor="mm")
+        _label(d, (640, 394), "The picture appears in a moment.", 16, MUTED, anchor="mm")
+    else:
+        _label(d, (640, 307), "Ready to mirror", 32, WHITE, True, anchor="mm")
+        _label(d, (640, 356), f"Control Centre  >  Screen Mirroring  >  {name}", 19,
+               (187, 205, 231), anchor="mm")
+        _label(d, (640, 394), "Your screen keeps its shape and turns with your device.",
+               16, MUTED, anchor="mm")
+        if message:
+            _label(d, (640, 440), message[:90], 14, MUTED, anchor="mm")
+
+    _label(d, (640, 665), "BACK   STOP MIRRORING AND RETURN TO PiTV", 14, MUTED, True, anchor="mm")
 
 
 def _imposter_header(canvas, title, tag="PARTY GAME"):
@@ -1783,6 +1854,8 @@ def render(state, log_fn=None):
         _draw_settings_log(canvas, state)
     elif view == "MUSIC":
         _draw_music(canvas, state)
+    elif view == "SCREEN_MIRROR":
+        _draw_screen_mirror(canvas, state)
     elif view == "IMPOSTER_WORD":
         _draw_imposter_word(canvas, state)
     elif view == "IMPOSTER_TURN":
