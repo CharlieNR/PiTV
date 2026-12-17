@@ -162,6 +162,18 @@ Choose a code different from every player's PIN. Older installations may still h
 
 If Homebridge is installed, `deploy.sh` attempts to install or update the PiTV Homebridge plugin. If the TV tile is missing or doesn't respond after an update, check the Homebridge logs and restart Homebridge if needed. The plugin is in the `homebridge-pitv-tv/` folder.
 
+#### PiTV's Homebridge UI build
+
+PiTV runs CharlieNR's fork of the Homebridge UI ([homebridge-config-ui-x](https://github.com/CharlieNR/homebridge-config-ui-x)) in place of the official release. A Pi Zero 2 W can't build the UI itself, so:
+
+1. `homebridge-ui.json` pins one exact commit of the fork.
+2. The **Build Homebridge UI** GitHub workflow builds that commit and publishes it as a PiTV release (`homebridge-ui-<commit>`), with a SHA-256 checksum.
+3. `deploy.sh` (and `screen homebridge install`) downloads that release, checks the checksum and the commit it was built from, and installs it into the copy of the UI that Homebridge runs, using that installation's own npm, exactly as the UI updates itself. If it's already installed nothing happens; if anything fails the current UI is left running.
+
+The fork has the same version number as the official release it's based on, so the installer sets the UI's own **update policy** (`homebridgeUiUpdatePolicy`) to `none`. Otherwise "Update all" would replace the fork with the next official release. It backs up `config.json` to `config.json.pitv-backup` first and changes nothing else. `screen homebridge restore-official` puts the official release back and sets the policy back to `all`.
+
+To move to a newer commit of the fork, change `commit` in `homebridge-ui.json` and push. Wait for the workflow to finish, then update the Pi. The UI needs Node.js 22.12 or newer.
+
 ### Updating PiTV
 
 After you have installed a version that includes these commands, update directly from the PiTV terminal:
@@ -326,6 +338,9 @@ Sky Q control is experimental and has not been confirmed on every setup. It uses
 | Command | What it does |
 |---|---|
 | `screen sky status` | Show whether Sky control is enabled, the device address and where navigation keys are routed. |
+| `screen homebridge status` | Show which Homebridge UI build is installed, which one is pinned and the UI's update policy. |
+| `screen homebridge install` | Install the pinned build of the Homebridge UI fork if it isn't already (`reinstall` forces it). |
+| `screen homebridge restore-official` | Put the official Homebridge UI release back. |
 | `screen sky on` | Enable Sky control using the default device address. |
 | `screen sky on 3` | Enable with logical address 3, if that matches your Sky box. |
 | `screen sky on 3 always` | Route navigation keys to Sky even when the active input isn't recognised as Sky. |

@@ -150,7 +150,7 @@ sudo mkdir -p /opt/pitv
 
 # Safely copy scripts, configs, and service files (skipping hidden folders like .git)
 sudo cp -f *.sh *.py *.service *.c /opt/pitv/ 2>/dev/null || true
-sudo cp -f .gitignore VERSION /opt/pitv/ 2>/dev/null || true
+sudo cp -f .gitignore VERSION homebridge-ui.json /opt/pitv/ 2>/dev/null || true
 
 # Install the bundled offline Lucide SVGs required by V2. The renderer creates
 # persistent PNG caches in the PiTV user's ~/.cache/pitv directory.
@@ -187,6 +187,18 @@ if [ -f /opt/pitv/pitv_rgb565.c ] && command -v cc >/dev/null 2>&1; then
     fi
 else
     echo "WARNING: C compiler unavailable; using safe Python fallback for framebuffer conversion."
+fi
+
+# Homebridge UI: install PiTV's pinned build of the homebridge-config-ui-x fork
+# (homebridge-ui.json), built by the "Build Homebridge UI" GitHub workflow.
+# It is a no-op when that build is already installed, and any failure leaves
+# the current UI in place. Homebridge is restarted by the plugin step below.
+if [ -f /opt/pitv/homebridge-ui.sh ] && [ -f /opt/pitv/homebridge-ui.json ]; then
+    echo "Checking the PiTV Homebridge UI build..."
+    if ! bash /opt/pitv/homebridge-ui.sh install --no-restart; then
+        echo "WARNING: the PiTV Homebridge UI build was not installed; the current UI is unchanged."
+        echo "         Retry later with: screen homebridge install"
+    fi
 fi
 
 # Copy the Homebridge TV plugin folder AND reinstall it into Homebridge.

@@ -1,0 +1,116 @@
+name: Build Homebridge UI
+
+# Builds the pinned commit of CharlieNR/homebridge-config-ui-x (named in
+# homebridge-ui.json) exactly as Homebridge builds a release, and attaches the
+# npm package to a PiTV release named homebridge-ui-<short commit>. The Pi
+# downloads that file: a Zero 2 W does not have the memory to build the
+# Angular UI itself. The fork repository is only read, never changed.
+
+on:
+  push:
+    paths:
+      - homebridge-ui.json
+      - .github/workflows/homebridge-ui.yml
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: homebridge-ui-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Check out PiTV
+        uses: actions/checkout@v4
+
+      - name: Read the pinned fork commit
+        id: pin
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json, re
+          pin = json.load(open("homebridge-ui.json"))
+          commit = pin["commit"].strip().lower()
+          if not re.fullmatch(r"[0-9a-f]{40}", commit):
+              raise SystemExit("homebridge-ui.json: commit must be a full 40-character SHA")
+          if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", pin["repository"]):
+              raise SystemExit("homebridge-ui.json: repository must be owner/name")
+          if not re.fullmatch(r"[A-Za-z0-9_.-]+\.tgz", pin["asset"]):
+              raise SystemExit("homebridge-ui.json: asset must be a plain .tgz file name")
+          print(f"repository={pin['repository']}")
+          print(f"commit={commit}")
+          print(f"asset={pin['asset']}")
+          print(f"tag=homebridge-ui-{commit[:12]}")
+          PY
+
+      - name: Skip if this commit is already published
+        id: existing
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "${{ steps.pin.outputs.tag }}" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release ${{ steps.pin.outputs.tag }} already exists; nothing to build."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Check out the Homebridge UI fork
+        if: steps.existing.outputs.skip != 'true'
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ steps.pin.outputs.repository }}
+          ref: ${{ steps.pin.outputs.commit }}
+          path: homebridge-config-ui-x
+          # Only needed if the fork is ever made private: a read-only token
+          # saved as the HOMEBRIDGE_UI_TOKEN secret. A public fork needs none.
+          token: ${{ secrets.HOMEBRIDGE_UI_TOKEN || github.token }}
+          persist-credentials: false
+
+      - name: Set up Node.js
+        if: steps.existing.outputs.skip != 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Build
+        if: steps.existing.outputs.skip != 'true'
+        working-directory: homebridge-config-ui-x
+        run: |
+          npm ci --no-audit --no-fund
+          npm ci --prefix ui --no-audit --no-fund
+          npm run build
+
+      - name: Package
+        if: steps.existing.outputs.skip != 'true'
+        working-directory: homebridge-config-ui-x
+        run: |
+          # Record which fork commit this build came from. This only changes the
+          # packaged copy's package.json; the version number is left as is.
+          npm pkg set "pitvBuild.repository=${{ steps.pin.outputs.repository }}" \
+                      "pitvBuild.commit=${{ steps.pin.outputs.commit }}"
+          mkdir -p ../out
+          npm pack --pack-destination ../out
+          mv ../out/homebridge-config-ui-x-*.tgz "../out/${{ steps.pin.outputs.asset }}"
+          cd ../out
+          sha256sum "${{ steps.pin.outputs.asset }}" > "${{ steps.pin.outputs.asset }}.sha256"
+          tar -tzf "${{ steps.pin.outputs.asset }}" | grep -q '^package/public/index.html$'
+          tar -tzf "${{ steps.pin.outputs.asset }}" | grep -q '^package/dist/bin/hb-service.js$'
+          cat "${{ steps.pin.outputs.asset }}.sha256"
+
+      - name: Publish release
+        if: steps.existing.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${{ steps.pin.outputs.tag }}" \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "Homebridge UI build ${{ steps.pin.outputs.tag }}" \
+            --notes "Homebridge UI built from ${{ steps.pin.outputs.repository }}@${{ steps.pin.outputs.commit }} for PiTV. Installed by ./deploy.sh through homebridge-ui.sh." \
+            "out/${{ steps.pin.outputs.asset }}" \
+            "out/${{ steps.pin.outputs.asset }}.sha256"

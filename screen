@@ -42,6 +42,8 @@ Other modes:
   screen mirror                AirPlay screen mirroring (keeps the phone's shape)
   screen mirror output <auto|kms|fbdev|status>
                                mirroring video path (auto = KMS, fbdev fallback)
+  screen homebridge [status|install|reinstall|restore-official]
+                               the PiTV build of the Homebridge UI (your fork)
   screen game <name>   e.g. snake tetris invaders breakout shooter tictactoe
                             tyrian moonbuggy supertux boulderdash 2048 sudoku
                             minesweeper curseofwar nethack crawl dopewars
@@ -457,6 +459,16 @@ case "$CMD" in
     control)
         shift
         exec python3 /opt/pitv/pitv-config.py control "$@"
+        ;;
+
+    homebridge)
+        case "${2:-status}" in
+            status)           exec bash /opt/pitv/homebridge-ui.sh status ;;
+            install)          exec bash /opt/pitv/homebridge-ui.sh install ;;
+            reinstall)        exec bash /opt/pitv/homebridge-ui.sh install --force ;;
+            restore-official) exec bash /opt/pitv/homebridge-ui.sh restore-official ;;
+            *) echo "Usage: screen homebridge [status|install|reinstall|restore-official]" >&2; exit 1 ;;
+        esac
         ;;
 
     network)

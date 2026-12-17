@@ -200,6 +200,20 @@ reboot never comes back still pranking); the plugin polls it, and
 time, so refreshing `/opt/pitv` alone isn't enough).
 (`tv-state.sh` was the older homebridge-cmd4 approach and is superseded.)
 
+**Homebridge UI fork.** PiTV runs CharlieNR's fork of `homebridge-config-ui-x`
+(never edited from here — it is meant to go upstream). `homebridge-ui.json`
+pins one full commit SHA; the `Build Homebridge UI` workflow
+(`.github/workflows/homebridge-ui.yml`) builds it on GitHub (a Zero 2 W can't
+build Angular) and publishes `homebridge-config-ui-x-pitv.tgz` + `.sha256` as
+the release `homebridge-ui-<sha12>`, stamping `pitvBuild.commit` into its
+package.json. `homebridge-ui.sh` (run by `deploy.sh`, `screen homebridge …`)
+finds the UI Homebridge runs (`/opt/homebridge/lib/node_modules` first),
+verifies checksum + commit and `npm install -g --omit=dev`s it as that
+install's owner with its own npm/prefix. It also sets the UI's
+`homebridgeUiUpdatePolicy` to `none`, because the fork shares upstream's version
+number and "Update all" would otherwise swap it for the official release.
+To bump: change `commit`, push, let the workflow publish, then deploy.
+
 ## Guest sign-in: password, then the connection password
 
 Two steps, the second of which is **proof that you can see the telly** — which

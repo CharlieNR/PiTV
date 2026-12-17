@@ -123,7 +123,7 @@ except ImportError:
     EVDEV_OK = False
 
 # ChronosVer: vYYYY.MAJOR.MINOR.BUG
-VERSION = "v2026.2.4.1"
+VERSION = "v2026.2.5.0"
 
 # ─────────────────────────────────────────────────────────────────────
 # LOG SYSTEM
