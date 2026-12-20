@@ -7,6 +7,7 @@ PiTV also includes admin and guest web pages. The guest page is handy when frien
 ## Contents
 
 - [Features](#features)
+- [System architecture](#system-architecture)
 - [Installation](#installation)
 - [Getting started](#getting-started)
 - [Command reference](#command-reference)
@@ -23,6 +24,233 @@ PiTV also includes admin and guest web pages. The guest page is handy when frien
 - **Guest page:** let friends use a phone-friendly remote when Guest Mode is enabled.
 - **Game controllers:** optional Bluetooth controllers and game input support. The V2 Settings menu can scan and pair Bluetooth gamepads; deployment installs `bluez` and `python3-evdev` through the system package manager if needed.
 - **Imposter party game:** built-in multiplayer word-bluffing game. Its join QR is generated as a PNG and displayed as real pixels through the Linux framebuffer image viewer, with PIN verification, secret roles, timed voting and animated results.
+
+## System architecture
+
+PiTV is one Raspberry Pi Zero 2 W on one HDMI cable. Everything else is software on that Pi, plus whatever the household already owns (TV, Sky Q box, iPhones, gamepads). The diagrams below are drawn from the code as it stands; the table after them explains why each connection exists.
+
+### Hardware: what is physically connected
+
+```mermaid
+flowchart LR
+  subgraph LAN["Home Wi-Fi"]
+    IPHONE["iPhone / iPad<br/>AirPlay sender, Apple Home"]
+    BROWSER["Phone / laptop browser<br/>admin or guest page"]
+    SSHC["Computer with SSH<br/>screen CLI"]
+  end
+
+  PI["Raspberry Pi Zero 2 W<br/>console only, no desktop"]
+  TV["TV"]
+  SKY["Sky Q box"]
+  PAD["Gamepads<br/>USB or Bluetooth"]
+  KBD["USB keyboard<br/>optional"]
+  TVREMOTE["TV remote"]
+
+  PI == "HDMI: picture + sound + CEC" ==> TV
+  SKY == "HDMI: picture + CEC" ==> TV
+  TVREMOTE -. "IR" .-> TV
+  PAD -- "USB / Bluetooth HID" --> PI
+  KBD -- "USB HID" --> PI
+  IPHONE -- "Wi-Fi: AirPlay, HomeKit" --> PI
+  BROWSER -- "Wi-Fi: HTTP" --> PI
+  SSHC -- "Wi-Fi: SSH" --> PI
+```
+
+The Pi needs no IR blaster, relay or capture card: one HDMI cable gives it the screen, the speakers and the CEC bus that every other HDMI device (here the Sky Q box) shares.
+
+### Software on the Pi
+
+```mermaid
+flowchart TB
+  subgraph CLIENTS["Network clients"]
+    HOMEAPP["Apple Home"]
+    WEBC["Browsers"]
+    APLAY["AirPlay sender"]
+    SSH["SSH user"]
+  end
+
+  subgraph FRONT["Front-end processes"]
+    PLUGIN["Homebridge<br/>+ homebridge-pitv-tv"]
+    PORTALS["guest-portal.py<br/>:8080 guest, :80 admin"]
+    CLI["screen CLI, remote.py<br/>pin-admin, guest-admin, pitv-config"]
+  end
+
+  subgraph CHAN["Local command channels"]
+    UDP["UDP 127.0.0.1:8129<br/>HMAC-signed"]
+    FIFO[["/tmp/tv_menu.fifo<br/>mode 0660"]]
+  end
+
+  TVM["tv_menu.py — pitv-menu.service on tty1<br/>owns CEC, display, input routing"]
+
+  subgraph KIDS["Child processes of tv_menu"]
+    GAMES["Games + screensavers"]
+    MAPPER["controller-to-keys.py"]
+    SHAIR["shairport-sync + nqptp"]
+    UXP["UxPlay"]
+    CECCMD["cec-cmd.sh"]
+  end
+
+  subgraph DEV["Kernel devices"]
+    CECDEV["CEC adapter"]
+    FB["/dev/fb0 + KMS"]
+    INPUT["/dev/input/event*"]
+    UINPUT["/dev/uinput"]
+    AUDIO["ALSA HDMI audio"]
+  end
+
+  subgraph STORE["State"]
+    DURABLE[("~/.pitv/pitv-state.json")]
+    MARKERS[("/tmp status markers")]
+  end
+
+  MAINT["pitv-maintenance<br/>root, fixed actions"]
+
+  HOMEAPP -- "HomeKit" --> PLUGIN
+  WEBC -- "HTTP" --> PORTALS
+  SSH --> CLI
+  APLAY -- "AirPlay audio" --> SHAIR
+  APLAY -- "AirPlay mirroring" --> UXP
+
+  PLUGIN --> UDP
+  PORTALS --> UDP
+  PORTALS --> FIFO
+  CLI --> FIFO
+  UDP --> TVM
+  FIFO --> TVM
+
+  CECDEV <--> TVM
+  INPUT --> TVM
+  TVM --> FB
+  TVM --> UINPUT
+  TVM -- "sudo -n" --> MAINT
+  TVM --> KIDS
+
+  CECCMD --> CECDEV
+  INPUT --> MAPPER
+  MAPPER --> UINPUT
+  UINPUT --> GAMES
+  GAMES --> FB
+  UXP --> FB
+  SHAIR --> AUDIO
+
+  TVM <--> DURABLE
+  PORTALS <--> DURABLE
+  CLI <--> DURABLE
+  TVM --> MARKERS
+  PORTALS <--> MARKERS
+  MARKERS -- "polled" --> PLUGIN
+  DURABLE -- "control key only,<br/>via sudo -n reader" --> PLUGIN
+```
+
+Read it top to bottom: people reach a front-end process, every front end talks to `tv_menu.py` through one of two local channels, and only `tv_menu.py` and its children touch the hardware. Status flows back up through the state files.
+
+### How a command reaches the TV
+
+Every input path ends up in one of two places: the menu's `input_queue`, or the CEC bus. Only `tv_menu.py` decides which.
+
+```mermaid
+flowchart TB
+  subgraph SRC["Sources"]
+    A1["TV remote<br/>CEC key presses"]
+    A2["Gamepad<br/>evdev"]
+    A3["Apple Home / Control Centre<br/>via Homebridge plugin"]
+    A4["Guest / admin portal"]
+    A5["screen CLI / remote.py<br/>over SSH"]
+  end
+
+  A1 --> CECL["listen_cec_remote"]
+  A2 --> PADL["listen_controllers<br/>gated by controller_mode"]
+  A3 -- "PITV1 ts nonce hmac payload" --> UDPL["listen_cec_udp<br/>CommandVerifier"]
+  A4 -- "power, input,<br/>guest mode, Sky" --> UDPL
+  A4 -- "D-pad keys, typed keys,<br/>PAIR_SHOW, PIN_SHOW" --> FIFOL["listen_fifo"]
+  A5 --> FIFOL
+
+  UDPL -- "rejects unsigned, stale,<br/>replayed, wrong key" --> DROP["dropped + counted"]
+  UDPL -- "KEY token" --> ROUTE
+  FIFOL --> ROUTE
+  CECL --> Q
+  PADL --> Q
+
+  ROUTE{"route_remote_key"}
+  ROUTE -- "external game running" --> INJ["_remote_inject / _inject_char<br/>→ /dev/uinput → game"]
+  ROUTE -- "Sky mode on and TV on Sky input<br/>or Sky 'always'" --> SKYTX["Sky key<br/>CEC 0x44 / 0x45 to Sky"]
+  ROUTE -- "otherwise" --> Q["input_queue<br/>→ menu or built-in game"]
+  ROUTE -- "HOME" --> HOMEK["switch TV to Pi input<br/>+ back to menu"]
+
+  UDPL -- "TV_ON / TV_OFF" --> CECOUT["cec-cmd.sh on 0 / standby 0"]
+  UDPL -- "CEC tx frame<br/>regex-whitelisted" --> CECOUT
+  UDPL -- "KILL / JOKE / GUEST" --> MODES["kill switch, joke mode,<br/>guest mode"]
+  FIFOL -- "PAIR_SHOW / PIN_SHOW" --> OVER["connection-password /<br/>PIN overlay on the TV"]
+  SKYTX --> CECOUT
+  HOMEK --> CECOUT
+  CECOUT --> BUS(("CEC bus<br/>TV + Sky Q"))
+```
+
+Gamepads during an external game take a different route: `listen_controllers` stops injecting (`controller_mode = GAME_EXTERNAL`) and `controller-to-keys.py` reads the pads itself and types real keys through `/dev/uinput`.
+
+### How state flows back
+
+```mermaid
+sequenceDiagram
+  participant Remote as TV remote
+  participant TV
+  participant CEC as listen_cec_remote
+  participant File as /tmp/pitv-tv-state
+  participant Plugin as Homebridge plugin
+  participant Home as Apple Home
+
+  loop every 5 s
+    CEC->>TV: pow 0 (CEC Give Power Status)
+    TV-->>CEC: power status on / standby
+  end
+  Remote->>TV: power off (IR)
+  TV-->>CEC: report power: standby
+  CEC->>File: write "off"
+  CEC->>CEC: TV-follow standby, menu sleeps
+  Plugin->>File: poll
+  Plugin->>Home: Active = 0
+```
+
+The same pattern carries Guest Mode (`/tmp/pitv-guest-mode`), Joke Mode (`/tmp/pitv-joke-mode`) and the guest lock (`/tmp/pitv-guest-lock`): `tv_menu.py` or a portal writes the marker, and the Home switch or the portal page reads it, so every surface shows the same state within one poll.
+
+### Why each connection exists
+
+| Connection | Transport | What travels on it | Why it is needed |
+| --- | --- | --- | --- |
+| Pi ↔ TV | HDMI cable | Picture, sound, CEC | The only physical link. CEC on the same cable is what lets the Pi switch the TV on and off, change inputs and hear the TV remote without any IR hardware. |
+| Pi ↔ Sky Q box | CEC (via the TV) | User Control frames `0x44`/`0x45`, standby | The Sky box is already on the bus, so PiTV can act as its remote with no extra hardware. Off until `screen sky on`; only tokens in `SKY_KEYS` are ever sent. |
+| `listen_cec_remote` ↔ CEC adapter | Long-running `cec-client -d 8` | Key presses in, `pow 0` polls out, power and Active Source reports in | The menu must notice TV-remote keys and power changes made with the TV's own remote. A persistent client is the only way to receive unsolicited CEC traffic. |
+| `tv_menu.py` → `cec-cmd.sh` | Child process | One-shot `cec-client -s` command (`on 0`, `standby 0`, `tx …`) | Only one process can own the adapter at a time, so the script kills any `cec-client` (including the listener, which restarts a second later), sends the frame and exits. Output is discarded so it cannot draw over the menu. |
+| Gamepads → `/dev/input/event*` | USB / Bluetooth HID (pairing via `bluetoothctl` in Settings) | Button and axis events | Both the menu listener and the game mapper read pads directly through evdev; there is no desktop or input stack in between. |
+| `controller-to-keys.py` / `tv_menu.py` → `/dev/uinput` | Virtual keyboard | Real key events | Terminal and SDL games only understand a keyboard. uinput makes the pad, the SSH remote and the web D-pad look like one. Requires `./setup-input.sh`, otherwise games silently ignore input. |
+| `pitv_tvui.py`, screensavers, console games → `/dev/fb0` | Framebuffer writes (RGB565 packing in `pitv_rgb565.so` when built) | Rendered frames | There is no X11 or Wayland on the Pi; drawing straight to the framebuffer on tty1 keeps the Zero 2 W fast enough and boots straight into the TV interface. |
+| UxPlay → KMS (`kmssink`, vc4) or `/dev/fb0` (`fbdevsink`) | GStreamer, V4L2 hardware decode | Mirrored video | Hardware decode onto a KMS plane is the only way a Zero 2 W keeps up with mirroring; `fbdev` is the fallback when KMS fails. |
+| iPhone → `shairport-sync` | AirPlay 2 over Wi-Fi, timed by `nqptp` | Audio | Stream Music must appear as a *speaker*, never under Screen Mirroring, so it uses Shairport alone. AirPlay 2 needs `nqptp` for PTP timing. |
+| iPhone → UxPlay | AirPlay mirroring over Wi-Fi | Video + audio | A separate receiver with its own device ID so iOS never merges it with the speaker. The two receivers never run together. |
+| Homebridge plugin → `listen_cec_udp` | UDP `127.0.0.1:8129`, HMAC-signed | `TV_ON`/`TV_OFF`, `CEC tx …`, `KEY …`, `KILL_*`, `JOKE_*`, `GUEST_*`, `SKY_*` | Homebridge runs sandboxed (`ProtectSystem=strict`) and cannot write the `/tmp` FIFO, but it can always send a localhost datagram. Signing stops any other local process from driving the TV; the nonce stops replay. |
+| Homebridge plugin → control key | `sudo -n /usr/local/bin/pitv-read-control-key` | `CONTROL_KEY` only | The key lives in the private state file. A fixed sudo rule lets the Homebridge user read that one field and nothing else (no accounts, no PINs). |
+| Homebridge plugin → `/tmp/pitv-tv-state`, `-guest-mode`, `-joke-mode` | File polling | `on`/`off` | Keeps the Home tiles in step with changes made by the TV remote, the portals or the CLI, which never go through Homebridge. |
+| Apple Home ↔ Homebridge | HomeKit (HAP) on the LAN | TV power, input, remote keys, switches | The TV is published as an *external* accessory so it shows as a proper TV tile and drives the Control Centre remote. |
+| Browser → portals | HTTP on `:8080` (guest) and `:80` (admin) | Sign-in, controls, `/state` polls every 3 s | Lets people without SSH use a phone as a remote. Guests are gated by Guest Mode, the TV-shown connection password, the lock switch and the optional `screen network allow` list. |
+| Portals → `listen_cec_udp` | Signed UDP | `TV_ON`/`TV_OFF`, input switch (`CEC tx 1f:82:…`), `GUEST_ON`/`GUEST_OFF` (admin only), Sky keys | Same signed channel as Homebridge, so there is one authenticated path for anything that touches the CEC bus or Guest Mode. |
+| Portals, `screen` CLI, `remote.py` → `/tmp/tv_menu.fifo` | Named pipe, mode 0660 | Menu tokens, typed keys, `PAIR_SHOW`, `PIN_SHOW`, `PINKEY`, CLI commands | The simplest local channel for processes running as the PiTV user. 0660 keeps it to the PiTV user and group, because during a game it is a path to typing into that game. |
+| `tv_menu.py` → `pitv-maintenance` | `sudo -n` with an exact argument whitelist | `status`, `restart-menu`, `reboot`, `complete-shutdown`, `update experimental|main` | The Settings menu needs a few root actions. A root-owned helper with fixed arguments means the menu never passes a shell command or free-form name to a privileged process. |
+| Every component → `~/.pitv/pitv-state.json` | File, `flock`-protected, 0600 | Accounts, PBKDF2 hashes, PINs, emergency code, control key, settings, lock state | One durable store survives reboots and updates and is never committed. A lockdown is restored from it at boot. Legacy split files are imported once. |
+| `tv_menu.py` / portal → `/tmp/pitv-imposter-state.json` | File, `flock`-protected | Imposter game state | The TV and the players' phones (served by the guest portal) see the same round. Kept in `/tmp` so a reboot starts clean. |
+| `pitv_tvui.py` → `gateway.timeapi.world` | HTTPS, optional | Current UK time | Corrects the clock on a Pi with no RTC. The interface works without it. |
+| GitHub Actions → release → `homebridge-ui.sh` | HTTPS download, SHA-256 + commit check | Pre-built Homebridge UI fork | A Zero 2 W cannot build Angular, so the pinned fork is built on GitHub and only verified and installed on the Pi. |
+
+### Processes and privileges
+
+| Process | Started by | Runs as | Notes |
+| --- | --- | --- | --- |
+| `tv_menu.py` | `pitv-menu.service` (`Type=idle`, tty1, `Conflicts=getty@tty1`) | PiTV user | Owns the CEC bus, the framebuffer and the FIFO. `LimitNICE=-10` lets it start the AirPlay receivers at a higher priority than itself. |
+| `guest-portal.py` | `pitv-guest.service` | PiTV user | Port 8080. |
+| `guest-portal.py --admin` | `pitv-admin.service` | PiTV user | Port 80 via `CAP_NET_BIND_SERVICE`, never root. |
+| Games, screensavers, `controller-to-keys.py`, `shairport-sync`, UxPlay, `cec-cmd.sh` | `tv_menu.py` | PiTV user | Children of the menu, so the menu can stop them when the TV goes to standby or `HOME` is pressed. |
+| Homebridge + `homebridge-pitv-tv` | Homebridge's own service | Homebridge user | Sandboxed; talks to PiTV only through signed UDP and read-only `/tmp` markers. |
+| `pitv-maintenance` | `sudo -n` from `tv_menu.py` | root | Fixed actions only (see `/etc/sudoers.d/pitv-maintenance`). |
+| `nqptp` | `nqptp.service` | system | Timing for AirPlay 2. |
 
 ## Installation
 
