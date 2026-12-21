@@ -1,7 +1,7 @@
 {
   "_comment": "The Homebridge UI build PiTV installs: CharlieNR's fork of homebridge-config-ui-x, pinned to one commit. To move to a newer fork commit, change 'commit' (full 40-character SHA) and push; the 'Build Homebridge UI' workflow publishes the matching release, then ./deploy.sh installs it.",
   "repository": "CharlieNR/homebridge-config-ui-x",
-  "commit": "2aa93a738b461cc47295c129406d480112d19c4a",
+  "commit": "500ea98f4d8f553c14f7258dbb4407dc8d3f9e34",
   "release_repository": "CharlieNR/PiTV",
   "asset": "homebridge-config-ui-x-pitv.tgz"
 }
