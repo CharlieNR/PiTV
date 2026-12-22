@@ -97,6 +97,20 @@ def _web_keyboard_claim_active():
 DEADZONE = 20000
 
 
+def _announcement_showing():
+    """True while tv_menu shows an announcement over the paused game. The file
+    holds its end time, so a leftover file cannot block the gamepad for long."""
+    try:
+        with open("/tmp/pitv-announcement-active", encoding="ascii") as f:
+            return float(f.read()) > time.time()
+    except (OSError, ValueError):
+        return False
+
+
+def _input_blocked():
+    return _web_keyboard_claim_active() or _announcement_showing()
+
+
 def _dir(v):
     """Analog value → -1 / 0 / +1 with the dead-zone applied."""
     return 1 if v > DEADZONE else -1 if v < -DEADZONE else 0
@@ -392,11 +406,11 @@ def main():
 
     try:
         while True:
-            keyboard_claimed = _web_keyboard_claim_active()
+            keyboard_claimed = _input_blocked()
             if keyboard_claimed:
                 # Clear held directions and repeat timers so controller input
-                # cannot fight a browser keyboard claim, and does not resume
-                # unexpectedly when that claim expires.
+                # cannot fight a browser keyboard claim or reach a game paused
+                # by an announcement, and does not resume unexpectedly after.
                 for s in state.values():
                     s["hat"] = {"x": 0, "y": 0}
                     s["stick"] = {"x": 0, "y": 0}
@@ -410,7 +424,7 @@ def main():
                 btns = PLAYERS[pi]["buttons"]
                 try:
                     for event in key.fileobj.read():
-                        if keyboard_claimed or _web_keyboard_claim_active():
+                        if keyboard_claimed or _input_blocked():
                             continue
                         if event.type == ecodes.EV_KEY and event.value == 1:
                             if split_button(pi, event.code):
@@ -456,7 +470,7 @@ def main():
                     pass
 
             now = time.time()
-            if not keyboard_claimed and not _web_keyboard_claim_active():
+            if not keyboard_claimed and not _input_blocked():
                 for pi in state:
                     update_axis(pi, "x", now)
                     update_axis(pi, "y", now)

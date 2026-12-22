@@ -8,6 +8,7 @@
   screen network status              who may reach the web portals
   screen network allow <cidr>        add an allowed client range
   screen network clear               allow any address again
+  screen rollback on|off|status      auto-rollback after a failed update (off)
   screen mirror output <mode>        screen-mirroring video path (auto|kms|fbdev)
 
 Sky Q switching ON/OFF goes through the FIFO instead (tv_menu owns that state
@@ -172,6 +173,38 @@ def _can_read(path, user):
     return bool(mode & stat.S_IROTH)
 
 
+# ── auto-rollback ────────────────────────────────────────────────────
+ROLLBACK_SNAPSHOT = "/var/lib/pitv/rollback/current"
+
+
+def cmd_rollback(args):
+    """AUTO_ROLLBACK is the only switch. deploy.sh reads it on every run."""
+    sub = args[0] if args else "status"
+    if sub in ("on", "off") and len(args) == 1:
+        pitv_state.write_value("AUTO_ROLLBACK", sub == "on")
+        if sub == "on":
+            print("Auto-rollback is now ON.")
+            print("From the next update, PiTV saves the working version first and goes")
+            print("back to it if the new menu doesn't come up.")
+            print("Turn it off with:  screen rollback off")
+        else:
+            print("Auto-rollback is now OFF. A failed update stays as it is.")
+        return
+    if sub == "status" and len(args) <= 1:
+        on = pitv_state.read_value("AUTO_ROLLBACK", False) is True
+        print(f"Auto-rollback: {'ON' if on else 'OFF (default)'}")
+        if not on:
+            print("Turn it on with:  screen rollback on")
+        try:
+            with open(os.path.join(ROLLBACK_SNAPSHOT, "VERSION")) as f:
+                print(f"Saved version: {f.read().strip()}")
+        except OSError:
+            print("Saved version: none yet (one is made during an update while this is on)")
+        return
+    print("Usage: screen rollback on|off|status|now")
+    sys.exit(1)
+
+
 # ── network allowlist ────────────────────────────────────────────────
 def cmd_network(args):
     import ipaddress
@@ -305,6 +338,8 @@ def main():
         cmd_control(args[1:])
     elif cmd == "network":
         cmd_network(args[1:])
+    elif cmd == "rollback":
+        cmd_rollback(args[1:])
     elif cmd == "interface":
         cmd_interface(args[1:])
     elif cmd == "carousel":
@@ -312,7 +347,7 @@ def main():
     elif cmd == "mirror":
         cmd_mirror(args[1:])
     else:
-        print("Usage: pitv-config.py <sky|control|network|interface|carousel|mirror> ...")
+        print("Usage: pitv-config.py <sky|control|network|rollback|interface|carousel|mirror> ...")
         sys.exit(1)
 
 

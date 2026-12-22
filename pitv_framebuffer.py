@@ -844,6 +844,53 @@ def _display_image_region_unlocked(
     }
 
 
+def pack_rgb565(image: Image.Image) -> bytes | bytearray:
+    """Pack an image as tightly packed RGB565, using the fastest converter available."""
+    image = image.convert("RGB")
+    width, height = image.size
+    info = {
+        "width": width, "height": height,
+        "virtual_width": width, "virtual_height": height,
+        "xoffset": 0, "yoffset": 0,
+        "bits_per_pixel": 16, "bytes_per_pixel": 2,
+        "line_length": width * 2, "memory_length": width * height * 2,
+        "red": (11, 5, 0), "green": (5, 6, 0), "blue": (0, 5, 0),
+        "transparency": (0, 0, 0),
+    }
+    packed = _pack_rgb565_native(image, info, width, height) or _pack_with_numpy(image, info)
+    frame = packed["frame"] if packed else _pack_with_pillow_math(image, info)
+    if frame is None:
+        raise RuntimeError("No RGB565 converter is available.")
+    return frame
+
+
+def save_screen(device: str = "/dev/fb0") -> dict[str, Any]:
+    """Copy the visible page so restore_screen() can put it back."""
+    with DISPLAY_LOCK, open(device, "r+b", buffering=0) as fb:
+        info = _framebuffer_info(fb.fileno())
+        size = info["height"] * info["line_length"]
+        start = info["yoffset"] * info["line_length"]
+        with mmap.mmap(fb.fileno(), info["memory_length"],
+                       flags=mmap.MAP_SHARED, prot=mmap.PROT_READ) as mapped:
+            return {"yoffset": info["yoffset"], "pixels": mapped[start:start + size]}
+
+
+def restore_screen(saved: dict[str, Any], device: str = "/dev/fb0") -> None:
+    """Put back a page from save_screen(), on the page it was taken from."""
+    pixels = saved["pixels"]
+    with DISPLAY_LOCK, open(device, "r+b", buffering=0) as fb:
+        info = _framebuffer_info(fb.fileno())
+        if len(pixels) != info["height"] * info["line_length"]:
+            return                       # the display mode changed meanwhile
+        with mmap.mmap(fb.fileno(), info["memory_length"],
+                       flags=mmap.MAP_SHARED,
+                       prot=mmap.PROT_READ | mmap.PROT_WRITE) as mapped:
+            start = saved["yoffset"] * info["line_length"]
+            mapped[start:start + len(pixels)] = pixels
+        if info["yoffset"] != saved["yoffset"]:
+            _pan_to_page(fb.fileno(), saved["yoffset"])
+
+
 def _clear_framebuffer_unlocked(device: str = "/dev/fb0") -> None:
     """Clear the visible framebuffer to opaque black."""
     if not os.access(device, os.R_OK | os.W_OK):

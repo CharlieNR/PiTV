@@ -10,7 +10,10 @@ import secrets
 import re
 import selectors
 import shutil
+import stat
 import subprocess
+import sys
+import termios
 import threading
 import time
 import traceback
@@ -19,6 +22,8 @@ import pitv_secrets
 import pitv_state
 import pitv_imposter
 import pitv_framebuffer
+import pitv_overlay
+import pitv_announce
 import pitv_pins
 
 try:
@@ -95,6 +100,24 @@ def _handle_v2_render_error(exc):
         _GRAPHIC_LAST_ERROR_LOG = now
 
 
+# Written once this process has really drawn the menu. rollback.sh compares it
+# with the running service to decide whether an update came up properly.
+MENU_READY_FILE = "/tmp/pitv-menu-ready"
+_menu_ready_marked = False
+
+
+def _mark_menu_ready():
+    global _menu_ready_marked
+    if _menu_ready_marked:
+        return
+    _menu_ready_marked = True
+    try:
+        with open(MENU_READY_FILE, "w", encoding="ascii") as handle:
+            handle.write(str(os.getpid()))
+    except OSError as exc:
+        log(f"Could not write {MENU_READY_FILE}: {exc}")
+
+
 def _mark_v2_render_success():
     """Clear failure state after the first successful complete graphical frame."""
     global _GRAPHIC_UI_FAILED, _GRAPHIC_RENDER_RETRY_AFTER
@@ -123,7 +146,7 @@ except ImportError:
     EVDEV_OK = False
 
 # ChronosVer: vYYYY.MAJOR.MINOR.BUG
-VERSION = "v2026.2.6.0"
+VERSION = "v2026.2.7.0"
 
 # ─────────────────────────────────────────────────────────────────────
 # LOG SYSTEM
@@ -454,6 +477,14 @@ def _handle_controller_event(event) -> None:
     if not EVDEV_OK:
         return
 
+    if _announcer.active:
+        # Back or Home takes the announcement down; the paused game underneath
+        # sees nothing.
+        if (event.type == ecodes.EV_KEY and event.value == 1
+                and event.code in (ecodes.BTN_SOUTH, ecodes.BTN_MODE)):
+            _announcer.dismiss()
+        return
+
     mode = controller_mode
 
     if event.type == ecodes.EV_KEY and event.value == 1:   # key-down only
@@ -732,6 +763,13 @@ def listen_fifo():
                     # turn the whole mechanism on or off.
                     if cmd == "PAIR_SHOW":
                         pair_show()
+                        continue
+
+                    if cmd.startswith("ANNOUNCE "):
+                        _handle_announce_command(raw)
+                        continue
+                    if cmd == "ANNOUNCE_CLEAR":
+                        _announcer.dismiss()
                         continue
 
                     # Admin portal: briefly display a validated player PIN.
@@ -1608,6 +1646,7 @@ def _imposter_draw_results(stdscr,results,progress):
 
 def run_imposter(stdscr,players: list[str]) -> None:
     global controller_mode, _imposter_preparation, _IMPOSTER_DRAW_SCREEN
+    global _IMPOSTER_RUNNING
     if UI_VERSION == "2" and GRAPHIC_UI_AVAILABLE and pitv_tvui is not None:
         pitv_tvui.suspend_carousel()
     _IMPOSTER_DRAW_SCREEN = stdscr
@@ -1642,8 +1681,11 @@ def run_imposter(stdscr,players: list[str]) -> None:
     join_image_joined=None
     join_attempted_count=None
     log(f"Imposter started with {len(players)} players")
+    _IMPOSTER_RUNNING=True
     try:
         while True:
+            paused=_announcement_checkpoint()
+            if results_started is not None:results_started+=paused
             now=time.time();pitv_imposter.advance_deadlines(game_id,now)
             state=pitv_imposter.read_state()
             if state.get("game_id")!=game_id or state.get("phase")=="ended":break
@@ -1850,6 +1892,7 @@ def run_imposter(stdscr,players: list[str]) -> None:
     finally:
         if join_viewer is not None:
             _imposter_stop_join_image(stdscr,join_viewer,restore_terminal=False)
+        _IMPOSTER_RUNNING=False
         pitv_imposter.end_game(game_id);input_queue.clear();controller_mode=prior
         _IMPOSTER_DRAW_SCREEN = None
         if UI_VERSION == "2" and GRAPHIC_UI_AVAILABLE and pitv_tvui is not None:
@@ -1869,6 +1912,10 @@ def route_remote_key(tok: str) -> None:
     can't see."""
     global fake_off_active
     tok = tok.upper()
+    if _announcer.active:
+        if tok in ("BACK", "HOME", "SELECT", "ENTER"):
+            _announcer.dismiss()
+        return
     if fake_off_active:
         # Back/Home wakes the simulated screen. All other keys are ignored
         # while the display is intentionally blank. Also stop any game still
@@ -2387,6 +2434,8 @@ def _ensure_remote_ui():
 
 
 def _press_keys(keycodes, shift=False):
+    if _announcer.active:
+        return                            # the game is paused
     ui = _ensure_remote_ui()
     if not ui:
         return
@@ -2522,7 +2571,159 @@ def listen_cec_udp():
             time.sleep(0.5)
 
 
+# ─────────────────────────────────────────────────────────────────────
+# ANNOUNCEMENTS  (`screen announce`, or the admin web page)
+# ─────────────────────────────────────────────────────────────────────
+#
+# A message shown over whatever is on the TV. pitv_announce.py runs the
+# announcement in its own thread and pitv_overlay.py puts the picture up; this
+# part pauses PiTV while that happens:
+#
+#   * external games and screensavers are frozen (SIGSTOP) and later continued;
+#   * the menu and the built-in games stop at _announcement_checkpoint();
+#   * AirPlay carries on underneath, because freezing it would drop the phone.
+
+_foreground_lock      = threading.Lock()
+_foreground_proc      = None      # the external program on screen, if any
+_foreground_pausable  = True
+_foreground_frozen    = False     # an announcement is holding programs paused
+_foreground_paused: list = []     # the process ids it froze
+_IMPOSTER_RUNNING     = False
+
+
+def _set_foreground_process(proc, pausable: bool = True) -> None:
+    """Note which external program owns the screen (None when it ends)."""
+    global _foreground_proc, _foreground_pausable
+    with _foreground_lock:
+        _foreground_proc, _foreground_pausable = proc, pausable
+        if proc is not None and pausable and _foreground_frozen:
+            # It started just as an announcement went up.
+            _foreground_paused.extend(pitv_announce.pause_processes(proc.pid))
+
+
+def _nudge_home() -> None:
+    """Keep the "leave this game" request that ended an announcement early."""
+    if "HOME" not in input_queue:
+        input_queue.append("HOME")
+
+
+class _AnnouncementHost:
+    """What pitv_announce.Announcer needs from the menu."""
+
+    DISMISS_KEYS = {"BACK", "HOME", "SELECT"}
+    IGNORED_KEYS = {"UP", "DOWN", "LEFT", "RIGHT", "SPEED", "ENTER", "PLAY"}
+
+    def __init__(self):
+        self._restore_input = None
+        self._fake_off = False
+
+    log = staticmethod(log)
+
+    def refusal(self) -> str:
+        if tv_power_state == "off":
+            return pitv_announce.TV_OFF_MESSAGE
+        if tv_power_state != "on":
+            return pitv_announce.TV_UNKNOWN_MESSAGE
+        if hard_locked:
+            return "PiTV is locked down, so nothing was shown."
+        return ""
+
+    def begin(self) -> float:
+        global _foreground_frozen
+        self._fake_off = fake_off_active
+        if _IMPOSTER_RUNNING:
+            pitv_imposter.pause_deadlines()
+        with _foreground_lock:
+            _foreground_frozen = True
+            if (_foreground_proc is not None and _foreground_pausable
+                    and _foreground_proc.poll() is None):
+                _foreground_paused.extend(
+                    pitv_announce.pause_processes(_foreground_proc.pid))
+        # Watching another input: borrow the TV, as the pairing code does.
+        if tv_input_phys not in (None, PITV_INPUT_PHYS):
+            self._restore_input = tv_input_phys
+            _run_cec_cmd(f"tx 1f:82:{PITV_INPUT_PHYS}")
+            return 4.0                    # the TV needs a moment to switch
+        return 0.0
+
+    def show(self, text: str):
+        with _foreground_lock:
+            proc, pausable = _foreground_proc, _foreground_pausable
+        pids = (pitv_announce.process_tree(proc.pid)
+                if proc is not None and proc.poll() is None else [])
+        picture = pitv_overlay.show(pitv_overlay.render_announcement(text), pids,
+                                    share=bool(pids) and not pausable, log=log)
+        log(f"Announcement drawn using the {picture.method}")
+        return picture
+
+    def should_stop(self) -> bool:
+        return (tv_power_state != "on" or hard_locked or force_home_requested
+                or fake_off_active != self._fake_off)
+
+    def dismissed(self) -> bool:
+        if self.should_stop():
+            return False                  # leave the queue for whoever asked
+        waiting = input_queue[:]
+        del input_queue[:len(waiting)]
+        keep = [item for item in waiting if not isinstance(item, str)
+                or item not in self.DISMISS_KEYS | self.IGNORED_KEYS]
+        input_queue[:0] = keep            # e.g. a screen asked for by the CLI
+        return any(item in self.DISMISS_KEYS for item in waiting
+                   if isinstance(item, str))
+
+    def end(self) -> None:
+        global _foreground_frozen
+        if self.should_stop():
+            _nudge_home()
+        try:
+            # Keys typed on a USB keyboard meanwhile are not for the game.
+            termios.tcflush(sys.stdin.fileno(), termios.TCIFLUSH)
+        except (termios.error, OSError, ValueError):
+            pass
+        with _foreground_lock:
+            pitv_announce.resume_processes(_foreground_paused)
+            _foreground_paused.clear()
+            _foreground_frozen = False
+        if _IMPOSTER_RUNNING:
+            pitv_imposter.resume_deadlines()
+        back, self._restore_input = self._restore_input, None
+        # Leave the input alone if someone has changed it since.
+        if back and tv_power_state == "on" and tv_input_phys in (back, PITV_INPUT_PHYS):
+            _run_cec_cmd(f"tx 1f:82:{back}")
+
+
+_announcer = pitv_announce.Announcer(_AnnouncementHost())
+
+
+def _announcement_checkpoint() -> float:
+    """Called by every on-screen loop: waits while an announcement is up and
+    returns how many seconds that took, so timers can be moved along."""
+    return _announcer.wait_until_clear()
+
+
+def _show_rollback_notice() -> None:
+    """After an automatic rollback, say so on the TV the next time it is on."""
+    notice = str(pitv_state.read_value("ROLLBACK_NOTICE", "") or "")
+    if not notice:
+        return
+    while tv_power_state != "on" or not _menu_ready_marked or _announcer.active:
+        time.sleep(2)
+    if _announcer.request({"id": "", "text": notice[:pitv_announce.MAX_CHARS],
+                           "seconds": 30, "from": "auto-rollback"}):
+        pitv_state.write_value("ROLLBACK_NOTICE", "")
+
+
+def _handle_announce_command(raw: str) -> None:
+    try:
+        item = pitv_announce.decode_command(raw)
+    except ValueError as exc:
+        log(f"Rejected announcement: {exc}")
+        return
+    _announcer.request(item)
+
+
 _set_external_game_state(False)  # discard stale state if tv_menu restarted
+pitv_announce.mark_active(None)
 _clear_web_keyboard_lease()  # leases never survive a menu-service restart
 threading.Thread(target=listen_fifo,        daemon=True).start()
 threading.Thread(target=listen_cec_remote,  daemon=True).start()
@@ -2631,12 +2832,15 @@ def run_external_art(stdscr, art_entry, duration):
         ], color_pair=1, duration=4.0)
         return
 
+    _set_foreground_process(proc)
     start      = time.time()
     stop_event = threading.Event()
     intentional_exit = threading.Event()
 
     def _monitor():
+        nonlocal start
         while not stop_event.is_set():
+            start += _announcement_checkpoint()
             if duration and (time.time() - start >= duration):
                 intentional_exit.set()
                 proc.terminate(); return
@@ -2658,6 +2862,7 @@ def run_external_art(stdscr, art_entry, duration):
     monitor.join(timeout=1)
     if proc.poll() is None:
         proc.kill()
+    _set_foreground_process(None)
 
     log(f"Art stop: {requested_binary} (exit={exit_code}, runtime={elapsed:.2f}s)")
     curses.reset_prog_mode(); curses.curs_set(0)
@@ -2667,6 +2872,24 @@ def run_external_art(stdscr, art_entry, duration):
             f"{requested_binary} returned status {exit_code}.",
             "Check /tmp/pitv.log for details.",
         ], color_pair=1, duration=4.0)
+
+
+def _without_setgid(cmd_list: list) -> list:
+    """Start a setgid game (Breakout) without its extra group.
+
+    The kernel will not share the display handle of a program that gained
+    privileges, so an announcement could not be drawn over it. The group is
+    only there for the shared high-score file, which still works because
+    deploy.sh puts the PiTV user in that group; if it hasn't, change nothing."""
+    try:
+        info = os.stat(cmd_list[0])
+    except OSError:
+        return cmd_list
+    setpriv = shutil.which("setpriv") or "/usr/bin/setpriv"
+    if (not info.st_mode & stat.S_ISGID or info.st_gid not in os.getgroups()
+            or not os.path.exists(setpriv)):
+        return cmd_list
+    return [setpriv, "--no-new-privs"] + cmd_list
 
 
 def run_game(stdscr, cmd_list: list):
@@ -2771,7 +2994,9 @@ def run_game(stdscr, cmd_list: list):
             # Capture the game's stderr so a crash-on-launch (e.g. a game that
             # bails on this terminal) leaves a diagnosable trace in the log.
             game_log = open("/tmp/pitv-game.log", "w")
-            proc = subprocess.Popen(cmd_list, env=env, stderr=game_log)
+            proc = subprocess.Popen(_without_setgid(cmd_list) if is_sdl else cmd_list,
+                                    env=env, stderr=game_log)
+            _set_foreground_process(proc)
             game_key = next(
                 (key for _label, commands, key, _two_player in GAME_OPTIONS
                  if commands and commands[0] == binary),
@@ -2789,6 +3014,7 @@ def run_game(stdscr, cmd_list: list):
             return
 
         while True:
+            _announcement_checkpoint()
             while input_queue:
                 c = input_queue.pop(0)
                 if c in ("BACK", "HOME"):
@@ -2806,6 +3032,7 @@ def run_game(stdscr, cmd_list: list):
         if mapper_proc and mapper_proc.poll() is None:
             mapper_proc.terminate()
     finally:
+        _set_foreground_process(None)
         controller_mode = "MENU"
         _set_external_game_state(False)
         _clear_web_keyboard_lease()
@@ -2901,6 +3128,7 @@ def run_snake(stdscr):
             stdscr.addstr(top + ly, left + lx * CELL_W, " " * CELL_W, attr)
 
         while True:
+            last_step += _announcement_checkpoint()
             # ── Keyboard (fed into the same queue as controller/CEC) ──
             try:
                 ch = stdscr.getch()
@@ -3041,6 +3269,7 @@ def run_noughts(stdscr, vs_computer=False):
 
     try:
         while True:
+            _announcement_checkpoint()
             # Computer's move (single-player: you are X, the computer is O).
             if vs_computer and turn == "O" and not winner:
                 time.sleep(0.4)
@@ -3447,6 +3676,7 @@ def run_music(stdscr):
 
         _draw()
         while True:
+            _announcement_checkpoint()
             if _receiver_wants_exit(stdscr):
                 break
             if proc.poll() is not None:
@@ -3635,6 +3865,7 @@ def run_screen_mirror(stdscr):
                    + ["stdbuf", "-oL", "-eL", uxplay_bin]
                    + _mirror_uxplay_args(output, hw, screen))
         proc = subprocess.Popen(command, stdout=logf, stderr=subprocess.STDOUT)
+        _set_foreground_process(proc, pausable=False)
         started_at = time.monotonic()
         log(f"Mirror: UxPlay started; output={output}; "
             f"decoder={'V4L2 hardware' if hw else 'software'}; "
@@ -3642,6 +3873,7 @@ def run_screen_mirror(stdscr):
 
     def _stop():
         nonlocal proc, logf
+        _set_foreground_process(None)
         _stop_process(proc)
         proc = None
         _close_quietly(logf)
@@ -3739,6 +3971,7 @@ def run_screen_mirror(stdscr):
         _draw()
 
         while True:
+            _announcement_checkpoint()
             if _receiver_wants_exit(stdscr):
                 break
 
@@ -5620,6 +5853,7 @@ def main(stdscr):
     # Replace any marker left by a previous process; status must not report
     # a stale sleep state if the menu service has just restarted.
     _set_tv_ui_state("starting", force=True)
+    threading.Thread(target=_show_rollback_notice, daemon=True).start()
 
     curses.curs_set(0)
     stdscr.nodelay(True)
@@ -5688,6 +5922,9 @@ def main(stdscr):
     last_key_time = 0.0
 
     while True:
+        paused = _announcement_checkpoint()
+        if paused and art_stop_time:
+            art_stop_time += paused
         # Follow the TV's real CEC power state. Keep this process alive so it
         # can detect the next physical-remote or network power-on event; only
         # suspend PiTV's foreground activity/rendering, never Linux itself.
@@ -5712,6 +5949,8 @@ def main(stdscr):
                 last_view = None
                 _set_tv_ui_state("sleeping")
                 log("TV is in standby; PiTV interface sleeping. Raspberry Pi and wake controls remain on.")
+            if UI_VERSION != "2" or _ensure_v2_renderer():
+                _mark_menu_ready()        # nothing to draw until the TV is on
             # A slow idle loop avoids drawing animated frames while the TV is off.
             time.sleep(1.0)
             continue
@@ -6392,6 +6631,8 @@ def main(stdscr):
         # terminal cells over the graphics and adds needless console I/O.
         if not modern_graphic_mode:
             stdscr.refresh()
+            if UI_VERSION != "2":
+                _mark_menu_ready()
 
         if modern_graphic_mode and (not GRAPHIC_UI_AVAILABLE or pitv_tvui is None):
             _wait_for_v2_renderer()
@@ -6524,6 +6765,7 @@ def main(stdscr):
                 }
                 pitv_tvui.render(_graphic_state, log_fn=log)
                 _mark_v2_render_success()
+                _mark_menu_ready()
             except Exception as _graphic_render_exc:
                 # Do not refresh curses or draw a text menu here. A failed V2
                 # frame is cleared to black, and rendering is retried after a

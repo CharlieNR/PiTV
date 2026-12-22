@@ -261,6 +261,16 @@ def check_emergency_status() -> int:
     return 1 if code in {"000000", "159753"} else 0
 
 
+def auto_rollback_status() -> int:
+    """Read-only deployment check: 0 only if auto-rollback was switched on."""
+    try:
+        with open(STATE_FILE, "r", encoding="utf-8") as handle:
+            state = json.load(handle)
+    except Exception:
+        return 1
+    return 0 if isinstance(state, dict) and state.get("AUTO_ROLLBACK") is True else 1
+
+
 def main() -> int:
     import sys
 
@@ -273,7 +283,9 @@ def main() -> int:
         return get_control_key_for_helper()
     if command == "check-emergency-status":
         return check_emergency_status()
-    print("Usage: pitv_state.py ensure|get-control-key|check-emergency-status",
+    if command == "auto-rollback-status":
+        return auto_rollback_status()
+    print("Usage: pitv_state.py ensure|get-control-key|check-emergency-status|auto-rollback-status",
           file=__import__("sys").stderr)
     return 2
 

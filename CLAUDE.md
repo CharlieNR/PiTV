@@ -146,6 +146,43 @@ Two separate home shortcuts, two separate receivers, never running together:
   (`LimitNICE=-10` in `pitv-menu.service`, checked by
   `_receiver_priority_prefix`), so menu work cannot starve audio.
 
+## TV announcements
+
+`screen announce "<text>" [seconds]`, or the admin portal's card (`/announce`,
+`/announce?text=…` only prefills) → FIFO `ANNOUNCE <ascii json>` → `Announcer`
+(`pitv_announce.py`) with `_AnnouncementHost` in `tv_menu.py`.
+
+- **Refused unless `tv_power_state == "on"`** (unknown counts as not on) and in
+  a hard lockdown. The sender checks `/tmp/pitv-tv-state` first; the real answer
+  comes back in `/tmp/pitv-announcement.json`, so never report "shown" without it.
+- **Every loop that owns the screen must call `_announcement_checkpoint()`** and
+  move its timers on by the seconds it returns. External programs are
+  registered with `_set_foreground_process()`; games and screensavers are
+  frozen with SIGSTOP, UxPlay is not (`pausable=False`) or the phone disconnects.
+- **Drawing** (`pitv_overlay.py`): SDL games and UxPlay own the DRM device, so
+  `/dev/fb0` is hidden behind them. The picture goes on a spare KMS overlay
+  plane, through the child's own card fd (`pidfd_getfd`). If that program can't
+  be covered it is an error, never a silent write to a hidden framebuffer.
+  `/dev/fb0` with save/restore is the fallback when no KMS plane can be used.
+- The kernel refuses `pidfd_getfd` on a setgid program, so `_without_setgid()`
+  starts Breakout with `setpriv --no-new-privs`; `deploy.sh` adds the PiTV user
+  to `games` so its high scores still save.
+- `/tmp/pitv-announcement-active` holds the end time; `controller-to-keys.py`
+  drops gamepad input until then.
+- Announcement text is never logged. Admins only; guests have no route to it.
+
+## Auto-rollback (OFF by default)
+
+**Turn it on with `screen rollback on`** (`AUTO_ROLLBACK` in the state file;
+absent means off, and it must stay off by default). `deploy.sh` then runs
+`rollback.sh save` before replacing files and `rollback.sh check` after the
+restart; any failure in between restores the saved version from the EXIT trap.
+"Healthy" means `/tmp/pitv-menu-ready` holds the running menu's PID, which
+`_mark_menu_ready()` writes after the first real frame, for 20 s. A version that
+isn't healthy is never saved. The script runs from `/usr/local/lib/pitv`, so
+restoring `/opt/pitv` can't replace it mid-run. `ROLLBACK_NOTICE` in the state
+file is announced the next time the TV is on.
+
 ## Sky Q remote (off by default)
 
 The Sky Q box is on the same CEC bus, so `tv_menu` can drive it by sending
