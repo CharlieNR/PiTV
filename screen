@@ -66,7 +66,10 @@ Player PINs (unlock locked games; the log records who played):
   screen pin rename <old> <new>             rename a person
 
 Updates:
-  screen update                         update from the experimental branch
+  screen update                         update from experimental (or from HOMEBRIDGE
+                                        when that is the branch in use)
+  screen update experimental            switch to experimental (official Homebridge UI)
+  screen update homebridge              switch to HOMEBRIDGE (PiTV's Homebridge UI fork)
   screen update safe                    update from the stable main branch
   screen update --force --reset         delete saved PiTV data, then recreate defaults
                                         (no settings backup; requires sudo authentication)
@@ -359,22 +362,30 @@ case "$CMD" in
         ;;
 
     update)
+        UPDATE_REPO="${PITV_REPO:-$HOME/PiTV}"
         UPDATE_BRANCH="experimental"
         UPDATE_ARGS=()
+        # A Pi on HOMEBRIDGE stays there unless another branch is named.
+        if [[ "$(git -C "$UPDATE_REPO" symbolic-ref --quiet --short HEAD 2>/dev/null)" == "HOMEBRIDGE" ]]; then
+            UPDATE_BRANCH="HOMEBRIDGE"
+        fi
 
         if [[ $# -eq 1 ]]; then
             :
         elif [[ $# -eq 2 && "${2:-}" == "safe" ]]; then
             UPDATE_BRANCH="main"
+        elif [[ $# -eq 2 && "${2:-}" == "experimental" ]]; then
+            UPDATE_BRANCH="experimental"
+        elif [[ $# -eq 2 && "${2,,}" == "homebridge" ]]; then
+            UPDATE_BRANCH="HOMEBRIDGE"
         elif [[ $# -eq 3 && ( ( "${2:-}" == "--force" && "${3:-}" == "--reset" ) || ( "${2:-}" == "--reset" && "${3:-}" == "--force" ) ) ]]; then
             UPDATE_ARGS=(--force --reset)
         else
-            echo "Usage: screen update [safe]" >&2
+            echo "Usage: screen update [safe|experimental|homebridge]" >&2
             echo "       screen update --force --reset" >&2
             exit 1
         fi
 
-        UPDATE_REPO="${PITV_REPO:-$HOME/PiTV}"
         UPDATE_SCRIPT="$UPDATE_REPO/update.sh"
         if [[ ! -f "$UPDATE_SCRIPT" ]]; then
             echo "PiTV updater not found: $UPDATE_SCRIPT" >&2

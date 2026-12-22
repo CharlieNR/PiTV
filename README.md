@@ -234,11 +234,11 @@ The same pattern carries Guest Mode (`/tmp/pitv-guest-mode`), Joke Mode (`/tmp/p
 | Browser → portals | HTTP on `:8080` (guest) and `:80` (admin) | Sign-in, controls, `/state` polls every 3 s | Lets people without SSH use a phone as a remote. Guests are gated by Guest Mode, the TV-shown connection password, the lock switch and the optional `screen network allow` list. |
 | Portals → `listen_cec_udp` | Signed UDP | `TV_ON`/`TV_OFF`, input switch (`CEC tx 1f:82:…`), `GUEST_ON`/`GUEST_OFF` (admin only), Sky keys | Same signed channel as Homebridge, so there is one authenticated path for anything that touches the CEC bus or Guest Mode. |
 | Portals, `screen` CLI, `remote.py` → `/tmp/tv_menu.fifo` | Named pipe, mode 0660 | Menu tokens, typed keys, `PAIR_SHOW`, `PIN_SHOW`, `PINKEY`, CLI commands | The simplest local channel for processes running as the PiTV user. 0660 keeps it to the PiTV user and group, because during a game it is a path to typing into that game. |
-| `tv_menu.py` → `pitv-maintenance` | `sudo -n` with an exact argument whitelist | `status`, `restart-menu`, `reboot`, `complete-shutdown`, `update experimental|main` | The Settings menu needs a few root actions. A root-owned helper with fixed arguments means the menu never passes a shell command or free-form name to a privileged process. |
+| `tv_menu.py` → `pitv-maintenance` | `sudo -n` with an exact argument whitelist | `status`, `restart-menu`, `reboot`, `complete-shutdown`, `update experimental`, `update main`, `update HOMEBRIDGE` | The Settings menu needs a few root actions. A root-owned helper with fixed arguments means the menu never passes a shell command or free-form name to a privileged process. |
 | Every component → `~/.pitv/pitv-state.json` | File, `flock`-protected, 0600 | Accounts, PBKDF2 hashes, PINs, emergency code, control key, settings, lock state | One durable store survives reboots and updates and is never committed. A lockdown is restored from it at boot. Legacy split files are imported once. |
 | `tv_menu.py` / portal → `/tmp/pitv-imposter-state.json` | File, `flock`-protected | Imposter game state | The TV and the players' phones (served by the guest portal) see the same round. Kept in `/tmp` so a reboot starts clean. |
 | `pitv_tvui.py` → `gateway.timeapi.world` | HTTPS, optional | Current UK time | Corrects the clock on a Pi with no RTC. The interface works without it. |
-| GitHub Actions → release → `homebridge-ui.sh` | HTTPS download, SHA-256 + commit check | Pre-built Homebridge UI fork | A Zero 2 W cannot build Angular, so the pinned fork is built on GitHub and only verified and installed on the Pi. |
+| GitHub Actions → release → `homebridge-ui.sh` | HTTPS download, SHA-256 + commit check | Pre-built Homebridge UI fork (`HOMEBRIDGE` branch only) | A Zero 2 W cannot build Angular, so the pinned fork is built on GitHub and only verified and installed on the Pi. |
 
 ### Processes and privileges
 
@@ -256,7 +256,7 @@ The same pattern carries Guest Mode (`/tmp/pitv-guest-mode`), Joke Mode (`/tmp/p
 
 ### Requirements
 
-A Raspberry Pi running Raspberry Pi OS or a compatible Debian-based system, a TV connected over HDMI, network access for setup, and terminal or SSH access to the Pi. Homebridge is needed only for Apple Home integration. Some games and AirPlay mirroring need optional packages.
+A Raspberry Pi running Raspberry Pi OS or a compatible Debian-based system, a TV connected over HDMI, network access for setup, and terminal or SSH access to the Pi. Homebridge is needed only for Apple Home integration; `deploy.sh` installs it if it is missing. Some games and AirPlay mirroring need optional packages.
 
 ### 1. Install Git
 
@@ -388,19 +388,30 @@ Choose a code different from every player's PIN. Older installations may still h
 
 ### Apple Home / Homebridge (optional)
 
-If Homebridge is installed, `deploy.sh` attempts to install or update the PiTV Homebridge plugin. If the TV tile is missing or doesn't respond after an update, check the Homebridge logs and restart Homebridge if needed. The plugin is in the `homebridge-pitv-tv/` folder.
+`deploy.sh` installs the official Homebridge package (Homebridge, its web UI and its own Node.js, from `repo.homebridge.io`) if the Pi doesn't have Homebridge yet. An existing Homebridge is left as it is. If the install fails, the rest of PiTV still deploys.
 
-#### PiTV's Homebridge UI build
+`deploy.sh` also installs or updates the PiTV plugin from the `homebridge-pitv-tv/` folder. On a new Homebridge, open `http://<pi-ip-address>:8581`, create your login, then open the **PiTV** plugin's settings and save them once to add the TV. If the TV tile is missing or doesn't respond after an update, check the Homebridge logs and restart Homebridge if needed.
 
-PiTV runs CharlieNR's fork of the Homebridge UI ([homebridge-config-ui-x](https://github.com/CharlieNR/homebridge-config-ui-x)) in place of the official release. A Pi Zero 2 W can't build the UI itself, so:
+#### Which Homebridge UI you get
+
+The branch decides. Both use the same official Homebridge backend, and `source` in `homebridge-ui.json` is the only setting that differs:
+
+| Branch | `source` | Homebridge web UI |
+|---|---|---|
+| `experimental` | `official` | The normal official release. |
+| `HOMEBRIDGE` | `fork` | CharlieNR's fork, [homebridge-config-ui-x](https://github.com/CharlieNR/homebridge-config-ui-x). |
+
+Switch with `screen update homebridge` or `screen update experimental`. Going back to `experimental` replaces the fork with the official release.
+
+A Pi Zero 2 W can't build the fork itself, so:
 
 1. `homebridge-ui.json` pins one exact commit of the fork.
 2. The **Build Homebridge UI** GitHub workflow builds that commit and publishes it as a PiTV release (`homebridge-ui-<commit>`), with a SHA-256 checksum.
 3. `deploy.sh` (and `screen homebridge install`) downloads that release, checks the checksum and the commit it was built from, and installs it into the copy of the UI that Homebridge runs, using that installation's own npm, exactly as the UI updates itself. If it's already installed nothing happens; if anything fails the current UI is left running.
 
-The fork has the same version number as the official release it's based on, so the installer sets the UI's own **update policy** (`homebridgeUiUpdatePolicy`) to `none`. Otherwise "Update all" would replace the fork with the next official release. It backs up `config.json` to `config.json.pitv-backup` first and changes nothing else. `screen homebridge restore-official` puts the official release back and sets the policy back to `all`.
+The fork has the same version number as the official release it's based on, so the installer sets the UI's own **update policy** (`homebridgeUiUpdatePolicy`) to `none`. Otherwise "Update all" would replace the fork with the next official release. It backs up `config.json` to `config.json.pitv-backup` first and changes nothing else. Restoring the official release sets the policy back to `all`.
 
-To move to a newer commit of the fork, change `commit` in `homebridge-ui.json` and push. Wait for the workflow to finish, then update the Pi. The UI needs Node.js 22.12 or newer.
+To move to a newer commit of the fork, change `commit` in `homebridge-ui.json` on `HOMEBRIDGE` and push. Wait for the workflow to finish, then update the Pi. The UI needs Node.js 22.12 or newer.
 
 ### Updating PiTV
 
@@ -410,7 +421,7 @@ After you have installed a version that includes these commands, update directly
 screen update
 ```
 
-This follows the `experimental` branch, which receives newer changes for testing. For the `main` branch instead, run:
+This follows the `experimental` branch, which receives newer changes for testing. If the Pi is on the `HOMEBRIDGE` branch, it stays there. For the `main` branch instead, run:
 
 ```bash
 screen update safe
@@ -539,7 +550,9 @@ After three incorrect game PIN attempts, the game keypad locks. Repeated failed 
 
 | Command | What it does |
 |---|---|
-| `screen update` | Back up device settings, then update from `experimental` and deploy it. |
+| `screen update` | Back up device settings, then update from `experimental` (or `HOMEBRIDGE`, if the Pi is on it) and deploy it. |
+| `screen update experimental` | The same, switching to `experimental` (official Homebridge UI). |
+| `screen update homebridge` | The same, switching to `HOMEBRIDGE` (PiTV's Homebridge UI fork). |
 | `screen update safe` | Back up device settings, then update from `main` and deploy it. |
 
 Updates do not intentionally reset your saved codes or accounts. Private settings backups are stored in `~/pitv-update-backups/`; local uncommitted code edits are preserved in Git stash.
@@ -566,8 +579,8 @@ Sky Q control is experimental and has not been confirmed on every setup. It uses
 | Command | What it does |
 |---|---|
 | `screen sky status` | Show whether Sky control is enabled, the device address and where navigation keys are routed. |
-| `screen homebridge status` | Show which Homebridge UI build is installed, which one is pinned and the UI's update policy. |
-| `screen homebridge install` | Install the pinned build of the Homebridge UI fork if it isn't already (`reinstall` forces it). |
+| `screen homebridge status` | Show which Homebridge UI is installed, which one this branch chooses and the UI's update policy. |
+| `screen homebridge install` | Install the Homebridge UI this branch chooses if it isn't already (`reinstall` forces it). |
 | `screen homebridge restore-official` | Put the official Homebridge UI release back. |
 | `screen sky on` | Enable Sky control using the default device address. |
 | `screen sky on 3` | Enable with logical address 3, if that matches your Sky box. |

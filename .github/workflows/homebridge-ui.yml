@@ -41,18 +41,24 @@ jobs:
               raise SystemExit("homebridge-ui.json: repository must be owner/name")
           if not re.fullmatch(r"[A-Za-z0-9_.-]+\.tgz", pin["asset"]):
               raise SystemExit("homebridge-ui.json: asset must be a plain .tgz file name")
+          if pin["source"] not in ("official", "fork"):
+              raise SystemExit("homebridge-ui.json: source must be official or fork")
+          print(f"source={pin['source']}")
           print(f"repository={pin['repository']}")
           print(f"commit={commit}")
           print(f"asset={pin['asset']}")
           print(f"tag=homebridge-ui-{commit[:12]}")
           PY
 
-      - name: Skip if this commit is already published
+      - name: Skip if this branch uses the official UI or the commit is already published
         id: existing
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if gh release view "${{ steps.pin.outputs.tag }}" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+          if [ "${{ steps.pin.outputs.source }}" = "official" ]; then
+            echo "This branch uses the official Homebridge UI; nothing to build."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          elif gh release view "${{ steps.pin.outputs.tag }}" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             echo "Release ${{ steps.pin.outputs.tag }} already exists; nothing to build."
             echo "skip=true" >> "$GITHUB_OUTPUT"
           else

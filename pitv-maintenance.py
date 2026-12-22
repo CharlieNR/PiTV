@@ -28,7 +28,7 @@ CONTROL_KEY_PATH = Path("/etc/pitv/control.key")
 RUNNER_PATH = Path("/usr/local/lib/pitv/deploy-runner.sh")
 HELPER_PATH = Path("/usr/local/sbin/pitv-maintenance")
 CEC_COMMAND_SCRIPT = Path("/opt/pitv/cec-cmd.sh")
-ALLOWED_BRANCHES = {"experimental", "main"}
+ALLOWED_BRANCHES = {"experimental", "main", "HOMEBRIDGE"}
 
 
 def _append_log(message: str) -> None:
@@ -256,7 +256,7 @@ def _backup_shared_control_key(config: dict, branch: str, update_output: str) ->
 def _standard_update_command(config: dict, branch: str) -> list[str]:
     """Build the same update.sh workflow used by screen update."""
     if branch not in ALLOWED_BRANCHES:
-        raise RuntimeError("Only experimental and main branches are permitted.")
+        raise RuntimeError("Only the experimental, main and HOMEBRIDGE branches are permitted.")
     return [
         "/usr/sbin/runuser", "-u", config["user"], "--",
         "/usr/bin/env",
@@ -281,7 +281,7 @@ def _update_worker(branch: str) -> int:
     if not re.fullmatch(r"[0-9a-f]{32}", os.environ.get("INVOCATION_ID", "")):
         raise RuntimeError("Update workers may only run as detached systemd tasks.")
     if branch not in ALLOWED_BRANCHES:
-        raise RuntimeError("Only experimental and main branches are permitted.")
+        raise RuntimeError("Only the experimental, main and HOMEBRIDGE branches are permitted.")
 
     config = _read_config()
     repo = config["repo"]
@@ -415,7 +415,7 @@ def _systemd_run(unit: str, argv: list[str], *, nonblocking: bool = False) -> No
 
 def _start_update(branch: str) -> None:
     if branch not in ALLOWED_BRANCHES:
-        raise RuntimeError("Only experimental and main branches are permitted.")
+        raise RuntimeError("Only the experimental, main and HOMEBRIDGE branches are permitted.")
     _read_config()
     try:
         current = json.loads(STATUS_PATH.read_text(encoding="utf-8"))
@@ -550,7 +550,7 @@ def main(argv: list[str]) -> int:
             return 0
         if len(args) == 2 and args[0] == "update-worker" and args[1] in ALLOWED_BRANCHES:
             return _update_worker(args[1])
-        print("Usage: pitv-maintenance <status|restart-menu|reboot|complete-shutdown|update experimental|update main>", file=sys.stderr)
+        print("Usage: pitv-maintenance <status|restart-menu|reboot|complete-shutdown|update experimental|update main|update HOMEBRIDGE>", file=sys.stderr)
         return 2
     except Exception as exc:
         _write_status("failed", f"Maintenance failed: {type(exc).__name__}: {exc}")

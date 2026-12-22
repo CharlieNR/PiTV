@@ -200,8 +200,14 @@ reboot never comes back still pranking); the plugin polls it, and
 time, so refreshing `/opt/pitv` alone isn't enough).
 (`tv-state.sh` was the older homebridge-cmd4 approach and is superseded.)
 
-**Homebridge UI fork.** PiTV runs CharlieNR's fork of `homebridge-config-ui-x`
-(never edited from here — it is meant to go upstream). `homebridge-ui.json`
+**Homebridge itself.** `deploy.sh` installs the official apt package when no
+Homebridge is found (`homebridge_present`) and never touches an existing one.
+
+**Homebridge UI.** `source` in `homebridge-ui.json` picks the UI: `official` on
+`experimental`, `fork` on `HOMEBRIDGE`. That line is the only intended
+difference between the branches, so keep it when merging. `official` leaves an
+official UI alone and replaces the fork if it finds one. The fork is CharlieNR's
+`homebridge-config-ui-x` (never edited from here — it is meant to go upstream). `homebridge-ui.json`
 pins one full commit SHA; the `Build Homebridge UI` workflow
 (`.github/workflows/homebridge-ui.yml`) builds it on GitHub (a Zero 2 W can't
 build Angular) and publishes `homebridge-config-ui-x-pitv.tgz` + `.sha256` as
@@ -333,3 +339,11 @@ live on the Pi, not here.
 Development branch: **`experimental`**, pushed to the remote branch of the same
 name and merged to `main` by PR. After pulling on the Pi:
 `git pull origin experimental && ./deploy.sh`.
+
+**`HOMEBRIDGE`** is `experimental` with the Homebridge UI fork switched on. Make
+changes on `experimental` and merge them into it. `screen update` and the TV's
+update button stay on `HOMEBRIDGE` when the checkout is on it.
+
+`update.sh` uses `umask 077` for its backup only, and `deploy.sh` sets
+`umask 022`: a private umask leaking into either makes new files in `/opt/pitv`
+readable by root only (`test_pitv_homebridge_ui.py` guards this).

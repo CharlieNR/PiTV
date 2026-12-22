@@ -4,9 +4,11 @@ on:
   push:
     branches:
       - experimental
+      - HOMEBRIDGE
   pull_request:
     branches:
       - experimental
+      - HOMEBRIDGE
   workflow_dispatch:
 
 permissions:

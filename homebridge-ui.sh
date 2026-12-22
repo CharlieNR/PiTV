@@ -1,14 +1,15 @@
 #!/usr/bin/env bash
-# homebridge-ui.sh — install PiTV's pinned build of the Homebridge UI.
+# homebridge-ui.sh — put the Homebridge UI this branch chooses in place.
 #
-# PiTV uses CharlieNR's fork of homebridge-config-ui-x. The fork is built by
+# "source" in homebridge-ui.json picks it: "official" is the normal npm release,
+# "fork" is CharlieNR's fork of homebridge-config-ui-x. The fork is built by
 # the "Build Homebridge UI" GitHub workflow (a Pi Zero 2 W cannot build the
 # Angular UI), published as a PiTV release, and installed here into whichever
 # copy of the UI Homebridge actually runs, the same way the UI updates itself:
 # `npm install -g --omit=dev` with that installation's own npm and prefix.
 #
 #   homebridge-ui.sh status              what is installed and what is pinned
-#   homebridge-ui.sh install [--force]   install the pinned build (no-op if present)
+#   homebridge-ui.sh install [--force]   install the chosen UI (no-op if present)
 #                            [--no-restart]
 #   homebridge-ui.sh restore-official    put the official npm release back
 #
@@ -22,6 +23,10 @@
 # unsupported Node.js leaves the current UI running.
 
 set -euo pipefail
+
+# npm runs as the Homebridge user but this script reads the result as the PiTV
+# user, so installed files must stay readable whatever umask the caller had.
+umask 022
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 MANIFEST="${PITV_HB_UI_MANIFEST:-$SCRIPT_DIR/homebridge-ui.json}"
@@ -39,6 +44,9 @@ manifest_value() {
 
 load_manifest() {
     [ -f "$MANIFEST" ] || fail "pin file not found: $MANIFEST"
+    UI_SOURCE="$(manifest_value source)"
+    [[ "$UI_SOURCE" == official || "$UI_SOURCE" == fork ]] \
+        || fail "source must be 'official' or 'fork', not: $UI_SOURCE"
     PIN_REPO="$(manifest_value repository)"
     PIN_COMMIT="$(manifest_value commit | tr 'A-F' 'a-f')"
     RELEASE_REPO="$(manifest_value release_repository)"
@@ -201,8 +209,12 @@ os.replace(tmp, path)' "$CONFIG_JSON" "$policy" \
 # ── Commands ─────────────────────────────────────────────────────────
 cmd_status() {
     load_manifest
-    echo "Pinned build : $PIN_REPO@${PIN_COMMIT:0:12}"
-    echo "Release      : https://github.com/$RELEASE_REPO/releases/tag/$RELEASE_TAG"
+    if [ "$UI_SOURCE" = fork ]; then
+        echo "Chosen UI    : $PIN_REPO@${PIN_COMMIT:0:12}"
+        echo "Release      : https://github.com/$RELEASE_REPO/releases/tag/$RELEASE_TAG"
+    else
+        echo "Chosen UI    : official npm release"
+    fi
     if ! find_installation; then
         echo "Installed    : Homebridge UI not found (is Homebridge installed?)"
         return 0
@@ -212,6 +224,8 @@ cmd_status() {
     echo "Installed    : $UI_PACKAGE $(installed_version) in $UI_MODULES (owner $UI_OWNER)"
     if [ -z "$commit" ]; then
         echo "Source       : official npm release (not the PiTV build)"
+    elif [ "$UI_SOURCE" = official ]; then
+        echo "Source       : PiTV build of ${commit:0:12} (run 'screen homebridge install' for the official UI)"
     elif [ "$commit" = "$PIN_COMMIT" ]; then
         echo "Source       : PiTV build of $PIN_REPO@${commit:0:12} (up to date)"
     else
@@ -233,6 +247,16 @@ cmd_install() {
     done
     load_manifest
     find_installation || { say "Homebridge UI not found; nothing to do (install Homebridge first)."; return 0; }
+
+    if [ "$UI_SOURCE" = official ]; then
+        # Leave an official UI alone; only undo a fork from another branch.
+        if [ "$force" -eq 0 ] && [ -z "$(installed_commit)" ]; then
+            say "the official UI $(installed_version) is installed."
+        else
+            cmd_restore_official "$restart"
+        fi
+        return 0
+    fi
 
     if [ "$force" -eq 0 ] && [ "$(installed_commit)" = "$PIN_COMMIT" ]; then
         say "PiTV build ${PIN_COMMIT:0:12} is already installed."
@@ -276,16 +300,20 @@ cmd_install() {
     fi
 }
 
-cmd_restore_official() {
+cmd_restore_official() {   # cmd_restore_official [restart: 1|0]
+    local restart="${1:-1}"
     find_installation || fail "Homebridge UI not found"
     say "installing the official $UI_PACKAGE release from npm into $UI_PREFIX..."
     local allow
     allow="$(allow_scripts_flag)"
     # shellcheck disable=SC2086
     run_npm install -g --omit=dev $allow "$UI_PACKAGE@latest" || fail "npm install failed"
+    [ -z "$(installed_commit)" ] || fail "install finished but the fork is still in place"
     say "installed official $UI_PACKAGE $(installed_version)."
     set_update_policy all
-    restart_homebridge
+    if [ "$restart" -eq 1 ]; then
+        restart_homebridge
+    fi
 }
 
 case "${1:-status}" in

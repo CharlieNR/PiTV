@@ -4,9 +4,9 @@ set -euo pipefail
 
 TARGET_BRANCH="${1:-}"
 case "$TARGET_BRANCH" in
-    experimental|main) ;;
+    experimental|main|HOMEBRIDGE) ;;
     *)
-        echo "Usage: update.sh [experimental|main] [--force --reset]" >&2
+        echo "Usage: update.sh [experimental|main|HOMEBRIDGE] [--force --reset]" >&2
         exit 2
         ;;
 esac
@@ -16,14 +16,14 @@ FORCE_RESET=0
 if [[ "$#" -eq 2 && ( ( "$1" == "--force" && "$2" == "--reset" ) || ( "$1" == "--reset" && "$2" == "--force" ) ) ]]; then
     FORCE_RESET=1
 elif [[ "$#" -ne 0 ]]; then
-    echo "Usage: update.sh [experimental|main] [--force --reset]" >&2
+    echo "Usage: update.sh [experimental|main|HOMEBRIDGE] [--force --reset]" >&2
     echo "The reset option requires BOTH --force and --reset." >&2
     exit 2
 fi
 
-# Reset is deliberately limited to experimental; main is the user's backup
+# Reset is limited to the development branches; main is the user's backup
 # branch and must never be destructively reset by this shortcut.
-if [[ "$FORCE_RESET" -eq 1 && "$TARGET_BRANCH" != "experimental" ]]; then
+if [[ "$FORCE_RESET" -eq 1 && "$TARGET_BRANCH" == "main" ]]; then
     echo "Refusing to reset persistent data while updating main." >&2
     echo "Use: screen update --force --reset" >&2
     exit 2
@@ -61,6 +61,9 @@ if [[ "$FORCE_RESET" -eq 1 ]]; then
 else
     # Back up device-only settings before touching the checkout or deploying.
     # The backup is private and outside Git.
+    # Only the backup is private: Git and deploy.sh must not inherit this umask,
+    # or new program files become unreadable to the accounts that run them.
+    ORIGINAL_UMASK="$(umask)"
     umask 077
     mkdir -p "$BACKUP_DIR"
     chmod 700 "$BACKUP_ROOT" "$BACKUP_DIR"
@@ -82,6 +85,7 @@ else
         echo "Backed up the shared control key."
     fi
 
+    umask "$ORIGINAL_UMASK"
     echo "Private settings backup: $BACKUP_DIR"
 fi
 
@@ -102,7 +106,9 @@ fi
 if git -C "$REPO" show-ref --verify --quiet "refs/heads/$TARGET_BRANCH"; then
     git -C "$REPO" switch "$TARGET_BRANCH"
 else
-    git -C "$REPO" switch --track -c "$TARGET_BRANCH" "origin/$TARGET_BRANCH"
+    # No --track: Git refuses it in a --single-branch clone. The pull below
+    # names its remote and branch, so tracking is not needed.
+    git -C "$REPO" switch --no-track -c "$TARGET_BRANCH" "origin/$TARGET_BRANCH"
 fi
 
 # Fast-forward only: never discard local commits or rewrite branch history.

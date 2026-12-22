@@ -123,7 +123,7 @@ except ImportError:
     EVDEV_OK = False
 
 # ChronosVer: vYYYY.MAJOR.MINOR.BUG
-VERSION = "v2026.2.5.0"
+VERSION = "v2026.2.6.0"
 
 # ─────────────────────────────────────────────────────────────────────
 # LOG SYSTEM
@@ -4928,7 +4928,7 @@ def _settings_current_items():
             ("Installed version", VERSION, "Version of the currently running menu", "SHOW_VERSION"),
             ("Maintenance status", str(maintenance.get("status", "idle")).upper(),
              str(maintenance.get("message", "No maintenance task this boot")), "MAINT_STATUS"),
-            ("Update experimental", "", "Back up settings and update from experimental", "CONFIRM_UPDATE_EXPERIMENTAL"),
+            (f"Update {_settings_update_branch()}", "", f"Back up settings and update from {_settings_update_branch()}", "CONFIRM_UPDATE_EXPERIMENTAL"),
             ("Update stable / main", "", "Back up settings and update from main", "CONFIRM_UPDATE_STABLE"),
             ("Restart PiTV menu", "", "Restart only the menu service", "CONFIRM_RESTART_MENU"),
             ("Reboot Raspberry Pi", "", "Restart the entire device", "CONFIRM_REBOOT"),
@@ -5000,9 +5000,21 @@ def _settings_refresh_logs():
     settings_log_scroll = max(0, len(safe)-18)
 
 
+def _settings_update_branch():
+    """The development branch updates follow: HOMEBRIDGE when the checkout is on
+    it, else experimental, so an update never silently swaps the Homebridge UI."""
+    try:
+        with open(os.path.expanduser("~/PiTV/.git/HEAD"), encoding="utf-8") as handle:
+            if handle.read().strip() == "ref: refs/heads/HOMEBRIDGE":
+                return "HOMEBRIDGE"
+    except OSError:
+        pass
+    return "experimental"
+
+
 def _settings_start_maintenance(action, branch=None):
     """Request a fixed, whitelisted maintenance action through PiTV's root helper."""
-    if action == "update" and branch in ("experimental", "main"):
+    if action == "update" and branch in ("experimental", "main", "HOMEBRIDGE"):
         args = ["update", branch]
         label = f"Update from {branch}"
     elif action == "restart-menu":
@@ -5392,7 +5404,7 @@ def _settings_execute_confirm():
         _settings_refresh_logs()
         _settings_set_message("PiTV log cleared.")
     elif action == "UPDATE_EXPERIMENTAL":
-        _settings_start_maintenance("update", "experimental")
+        _settings_start_maintenance("update", _settings_update_branch())
     elif action == "UPDATE_STABLE":
         _settings_start_maintenance("update", "main")
     elif action == "RESTART_MENU":
@@ -5510,7 +5522,7 @@ def _settings_select_action(item):
             f"{str(status.get('status', 'idle')).upper()}: {status.get('message', 'No maintenance task this boot')}"
         )
     elif action == "CONFIRM_UPDATE_EXPERIMENTAL":
-        _settings_begin_confirmation("UPDATE_EXPERIMENTAL", "Update from experimental? Settings will be backed up.")
+        _settings_begin_confirmation("UPDATE_EXPERIMENTAL", f"Update from {_settings_update_branch()}? Settings will be backed up.")
     elif action == "CONFIRM_UPDATE_STABLE":
         _settings_begin_confirmation("UPDATE_STABLE", "Update from stable/main? Settings will be backed up.")
     elif action == "CONFIRM_RESTART_MENU":

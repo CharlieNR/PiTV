@@ -2,6 +2,12 @@
 # Exit on any error
 set -e
 
+# Everything deployed here is program code that other accounts must read (the
+# PiTV user, Homebridge, apt). A caller may have set a private umask, which sudo
+# keeps, and new files would then be readable by root only. Private files
+# (accounts, keys, sudoers rules) set their own stricter modes explicitly.
+umask 022
+
 # If deployment fails after stopping the PiTV services, make a best effort to
 # bring them back up instead of leaving the TV menu and portals stopped.
 PITV_SERVICES_STOPPED=0
@@ -170,6 +176,14 @@ sudo chown root:root /opt/pitv
 sudo chmod 755 /opt/pitv
 sudo chown root:root /opt/pitv/*.py /opt/pitv/*.sh /opt/pitv/*.service
 sudo chmod 755 /opt/pitv/*.py /opt/pitv/*.sh
+# cp keeps the mode of a file that already exists, so also repair data files an
+# earlier deployment left readable by root only.
+for data_file in homebridge-ui.json VERSION .gitignore; do
+    if [ -f "/opt/pitv/$data_file" ]; then
+        sudo chown root:root "/opt/pitv/$data_file"
+        sudo chmod 644 "/opt/pitv/$data_file"
+    fi
+done
 
 # Build the native RGB565 framebuffer converter. This turns pixel packing into
 # one compiled-code pass instead of millions of slow ImageMath pixel operations.
@@ -189,10 +203,62 @@ else
     echo "WARNING: C compiler unavailable; using safe Python fallback for framebuffer conversion."
 fi
 
-# Homebridge UI: install PiTV's pinned build of the homebridge-config-ui-x fork
-# (homebridge-ui.json), built by the "Build Homebridge UI" GitHub workflow.
-# It is a no-op when that build is already installed, and any failure leaves
-# the current UI in place. Homebridge is restarted by the plugin step below.
+# ── Homebridge ──────────────────────────────────────────────────────
+# Install the official Homebridge apt package (Homebridge, its web UI and its
+# own Node.js) when this Pi has no Homebridge at all. An existing installation
+# of any kind is never touched. A failure only skips the Apple Home features.
+homebridge_present() {
+    command -v hb-service >/dev/null 2>&1 \
+        || command -v homebridge >/dev/null 2>&1 \
+        || [ -x /opt/homebridge/start.sh ] \
+        || systemctl cat homebridge.service >/dev/null 2>&1 \
+        || ss -Hltn 'sport = :8581' 2>/dev/null | grep -q .   # e.g. a container
+}
+
+install_homebridge() {
+    local key_file
+    key_file="$(mktemp)" || return 1
+    # Download the key to a file first: a failed download must not leave an
+    # empty keyring behind.
+    if ! { sudo apt-get update -qq \
+        && sudo apt-get install -y curl gpg \
+        && curl -fsSL --retry 3 -o "$key_file" https://repo.homebridge.io/KEY.gpg \
+        && sudo gpg --batch --yes --dearmor -o /usr/share/keyrings/homebridge.gpg "$key_file" \
+        && sudo chmod 644 /usr/share/keyrings/homebridge.gpg; }; then
+        rm -f "$key_file"
+        return 1
+    fi
+    rm -f "$key_file"
+    echo "deb [signed-by=/usr/share/keyrings/homebridge.gpg] https://repo.homebridge.io stable main" \
+        | sudo tee /etc/apt/sources.list.d/homebridge.list >/dev/null \
+        && sudo chmod 644 /etc/apt/sources.list.d/homebridge.list \
+        && sudo apt-get update -qq \
+        && sudo apt-get install -y homebridge
+}
+
+if homebridge_present; then
+    echo "Homebridge is already installed."
+else
+    echo "Homebridge is not installed; installing the official package (this can take several minutes)..."
+    if install_homebridge; then
+        hash -r
+        # The first start writes config.json, which the UI step below edits.
+        for _ in $(seq 1 60); do
+            sudo test -s /var/lib/homebridge/config.json && break
+            sleep 2
+        done
+        echo "Homebridge installed. Its web page is on port 8581."
+    else
+        echo "WARNING: Homebridge could not be installed; PiTV will work without Apple Home."
+        echo "         Run ./deploy.sh again to retry."
+    fi
+fi
+
+# Homebridge UI: use the one this branch chooses in homebridge-ui.json, either
+# the official release or PiTV's pinned build of the homebridge-config-ui-x
+# fork (built by the "Build Homebridge UI" GitHub workflow). It is a no-op when
+# that UI is already in place, and any failure leaves the current UI running.
+# Homebridge is restarted by the plugin step below.
 if [ -f /opt/pitv/homebridge-ui.sh ] && [ -f /opt/pitv/homebridge-ui.json ]; then
     echo "Checking the PiTV Homebridge UI build..."
     if ! bash /opt/pitv/homebridge-ui.sh install --no-restart; then
@@ -206,6 +272,9 @@ fi
 # update the running plugin — Homebridge must reinstall it from that path.
 if [ -d homebridge-pitv-tv ]; then
     sudo cp -rf homebridge-pitv-tv /opt/pitv/
+    # Homebridge runs the plugin from here as its own user.
+    sudo chown -R root:root /opt/pitv/homebridge-pitv-tv
+    sudo chmod -R u=rwX,go=rX /opt/pitv/homebridge-pitv-tv
     if command -v hb-service >/dev/null 2>&1; then
         echo "Reinstalling Homebridge PiTV TV plugin..."
         sudo hb-service add /opt/pitv/homebridge-pitv-tv 2>/dev/null || true
@@ -216,7 +285,7 @@ fi
 # Install the `screen` CLI (no extension, so not caught by the globs above)
 if [ -f screen ]; then
     sudo cp -f screen /usr/local/bin/screen
-    sudo chmod +x /usr/local/bin/screen
+    sudo chmod 755 /usr/local/bin/screen
 fi
 
 # ── Central persistent state ─────────────────────────────────────────
@@ -269,7 +338,7 @@ sudo chown root:root /etc/pitv/maintenance.json
 sudo chmod 644 /etc/pitv/maintenance.json
 # Exact argument lists only: the internal update-worker action is reserved
 # for detached systemd units and is not exposed through the menu user's sudo.
-printf '%s ALL=(root) NOPASSWD: /usr/local/sbin/pitv-maintenance status, /usr/local/sbin/pitv-maintenance restart-menu, /usr/local/sbin/pitv-maintenance reboot, /usr/local/sbin/pitv-maintenance complete-shutdown, /usr/local/sbin/pitv-maintenance update experimental, /usr/local/sbin/pitv-maintenance update main\n' "$PITV_USER" \
+printf '%s ALL=(root) NOPASSWD: /usr/local/sbin/pitv-maintenance status, /usr/local/sbin/pitv-maintenance restart-menu, /usr/local/sbin/pitv-maintenance reboot, /usr/local/sbin/pitv-maintenance complete-shutdown, /usr/local/sbin/pitv-maintenance update experimental, /usr/local/sbin/pitv-maintenance update main, /usr/local/sbin/pitv-maintenance update HOMEBRIDGE\n' "$PITV_USER" \
     | sudo tee /etc/sudoers.d/pitv-maintenance >/dev/null
 sudo chown root:root /etc/sudoers.d/pitv-maintenance
 sudo chmod 440 /etc/sudoers.d/pitv-maintenance
