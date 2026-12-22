@@ -21,6 +21,8 @@ PiTV also includes admin and guest web pages. The guest page is handy when frien
 - **On-screen menu:** Version 2 is the factory-default image-led TV interface, drawing directly to the Linux framebuffer (no desktop required). Its home screen has an animated game carousel with page dots, five quick shortcuts and a persistent Recently Played row. Carousel autoplay and interval are configurable. The Settings tab provides nested on-TV menus for controllers, player PINs, guest access, system updates/restarts and logs. Version 1 remains available as the Classic backup. Choose either with `screen version 1` or `screen version 2`; the setting persists and takes effect after restarting `pitv-menu.service`.
 - **Apple Home (optional):** a Homebridge TV tile for power, inputs and remote-key navigation, plus Guest Mode, Kill Switch and Joke Mode switches.
 - **Admin page:** manage accounts and TV controls from a browser.
+- **TV announcements:** send a full-screen message from the admin page. It covers whatever is on the TV and pauses a running game, and only works while the TV is on.
+- **Auto-rollback (off by default):** can go back to the previous version if an update stops the menu from starting. [How to turn it on](#auto-rollback-off-by-default).
 - **Guest page:** let friends use a phone-friendly remote when Guest Mode is enabled.
 - **Game controllers:** optional Bluetooth controllers and game input support. The V2 Settings menu can scan and pair Bluetooth gamepads; deployment installs `bluez` and `python3-evdev` through the system package manager if needed.
 - **Imposter party game:** built-in multiplayer word-bluffing game. Its join QR is generated as a PNG and displayed as real pixels through the Linux framebuffer image viewer, with PIN verification, secret roles, timed voting and animated results.
@@ -162,7 +164,7 @@ flowchart TB
   A2 --> PADL["listen_controllers<br/>gated by controller_mode"]
   A3 -- "PITV1 ts nonce hmac payload" --> UDPL["listen_cec_udp<br/>CommandVerifier"]
   A4 -- "power, input,<br/>guest mode, Sky" --> UDPL
-  A4 -- "D-pad keys, typed keys,<br/>PAIR_SHOW, PIN_SHOW" --> FIFOL["listen_fifo"]
+  A4 -- "D-pad keys, typed keys,<br/>PAIR_SHOW, PIN_SHOW,<br/>ANNOUNCE (admin only)" --> FIFOL["listen_fifo"]
   A5 --> FIFOL
 
   UDPL -- "rejects unsigned, stale,<br/>replayed, wrong key" --> DROP["dropped + counted"]
@@ -181,12 +183,38 @@ flowchart TB
   UDPL -- "CEC tx frame<br/>regex-whitelisted" --> CECOUT
   UDPL -- "KILL / JOKE / GUEST" --> MODES["kill switch, joke mode,<br/>guest mode"]
   FIFOL -- "PAIR_SHOW / PIN_SHOW" --> OVER["connection-password /<br/>PIN overlay on the TV"]
+  FIFOL -- "ANNOUNCE<br/>refused unless the TV is on" --> ANN["Announcer<br/>pauses the game, covers the screen"]
   SKYTX --> CECOUT
   HOMEK --> CECOUT
   CECOUT --> BUS(("CEC bus<br/>TV + Sky Q"))
 ```
 
 Gamepads during an external game take a different route: `listen_controllers` stops injecting (`controller_mode = GAME_EXTERNAL`) and `controller-to-keys.py` reads the pads itself and types real keys through `/dev/uinput`.
+
+While an announcement is up, `route_remote_key` passes nothing on: Back, Home or Select takes the message down and every other key is ignored, so nothing reaches the paused game.
+
+### How an announcement covers the screen
+
+```mermaid
+sequenceDiagram
+  participant Web as Admin page / screen announce
+  participant Menu as tv_menu.py (Announcer)
+  participant App as Game or UxPlay
+  participant HW as HDMI hardware planes
+
+  Web->>Web: refuse if /tmp/pitv-tv-state is not "on"
+  Web->>Menu: ANNOUNCE {id, text, seconds} over the FIFO
+  Menu->>Menu: refuse if the TV is not on, or PiTV is locked down
+  Menu->>App: SIGSTOP (games and screensavers only)
+  Menu->>App: borrow its display handle (pidfd_getfd), if it has one
+  Menu->>HW: show the message on a spare plane above everything
+  Menu-->>Web: /tmp/pitv-announcement.json: shown, or why not
+  Note over Menu,HW: until the time is up, Back is pressed or the TV goes off
+  Menu->>HW: switch that plane off
+  Menu->>App: SIGCONT
+```
+
+SDL games and Screen Mirror drive the display hardware directly, so anything written to `/dev/fb0` would be hidden behind them. The message therefore goes on a separate hardware layer above them, and nothing underneath has to be redrawn afterwards.
 
 ### How state flows back
 
@@ -224,6 +252,7 @@ The same pattern carries Guest Mode (`/tmp/pitv-guest-mode`), Joke Mode (`/tmp/p
 | Gamepads → `/dev/input/event*` | USB / Bluetooth HID (pairing via `bluetoothctl` in Settings) | Button and axis events | Both the menu listener and the game mapper read pads directly through evdev; there is no desktop or input stack in between. |
 | `controller-to-keys.py` / `tv_menu.py` → `/dev/uinput` | Virtual keyboard | Real key events | Terminal and SDL games only understand a keyboard. uinput makes the pad, the SSH remote and the web D-pad look like one. Requires `./setup-input.sh`, otherwise games silently ignore input. |
 | `pitv_tvui.py`, screensavers, console games → `/dev/fb0` | Framebuffer writes (RGB565 packing in `pitv_rgb565.so` when built) | Rendered frames | There is no X11 or Wayland on the Pi; drawing straight to the framebuffer on tty1 keeps the Zero 2 W fast enough and boots straight into the TV interface. |
+| `pitv_overlay.py` → KMS overlay plane, or `/dev/fb0` without KMS | DRM ioctls, through the running program's own display handle when it holds the screen | Announcement picture | Only one program at a time may change the display. Borrowing the handle of a child process is what lets PiTV draw above a game or mirrored video without closing it. |
 | UxPlay → KMS (`kmssink`, vc4) or `/dev/fb0` (`fbdevsink`) | GStreamer, V4L2 hardware decode | Mirrored video | Hardware decode onto a KMS plane is the only way a Zero 2 W keeps up with mirroring; `fbdev` is the fallback when KMS fails. |
 | iPhone → `shairport-sync` | AirPlay 2 over Wi-Fi, timed by `nqptp` | Audio | Stream Music must appear as a *speaker*, never under Screen Mirroring, so it uses Shairport alone. AirPlay 2 needs `nqptp` for PTP timing. |
 | iPhone → UxPlay | AirPlay mirroring over Wi-Fi | Video + audio | A separate receiver with its own device ID so iOS never merges it with the speaker. The two receivers never run together. |
@@ -233,7 +262,7 @@ The same pattern carries Guest Mode (`/tmp/pitv-guest-mode`), Joke Mode (`/tmp/p
 | Apple Home ↔ Homebridge | HomeKit (HAP) on the LAN | TV power, input, remote keys, switches | The TV is published as an *external* accessory so it shows as a proper TV tile and drives the Control Centre remote. |
 | Browser → portals | HTTP on `:8080` (guest) and `:80` (admin) | Sign-in, controls, `/state` polls every 3 s | Lets people without SSH use a phone as a remote. Guests are gated by Guest Mode, the TV-shown connection password, the lock switch and the optional `screen network allow` list. |
 | Portals → `listen_cec_udp` | Signed UDP | `TV_ON`/`TV_OFF`, input switch (`CEC tx 1f:82:…`), `GUEST_ON`/`GUEST_OFF` (admin only), Sky keys | Same signed channel as Homebridge, so there is one authenticated path for anything that touches the CEC bus or Guest Mode. |
-| Portals, `screen` CLI, `remote.py` → `/tmp/tv_menu.fifo` | Named pipe, mode 0660 | Menu tokens, typed keys, `PAIR_SHOW`, `PIN_SHOW`, `PINKEY`, CLI commands | The simplest local channel for processes running as the PiTV user. 0660 keeps it to the PiTV user and group, because during a game it is a path to typing into that game. |
+| Portals, `screen` CLI, `remote.py` → `/tmp/tv_menu.fifo` | Named pipe, mode 0660 | Menu tokens, typed keys, `PAIR_SHOW`, `PIN_SHOW`, `PINKEY`, `ANNOUNCE`, CLI commands | The simplest local channel for processes running as the PiTV user. 0660 keeps it to the PiTV user and group, because during a game it is a path to typing into that game. |
 | `tv_menu.py` → `pitv-maintenance` | `sudo -n` with an exact argument whitelist | `status`, `restart-menu`, `reboot`, `complete-shutdown`, `update experimental`, `update main`, `update HOMEBRIDGE` | The Settings menu needs a few root actions. A root-owned helper with fixed arguments means the menu never passes a shell command or free-form name to a privileged process. |
 | Every component → `~/.pitv/pitv-state.json` | File, `flock`-protected, 0600 | Accounts, PBKDF2 hashes, PINs, emergency code, control key, settings, lock state | One durable store survives reboots and updates and is never committed. A lockdown is restored from it at boot. Legacy split files are imported once. |
 | `tv_menu.py` / portal → `/tmp/pitv-imposter-state.json` | File, `flock`-protected | Imposter game state | The TV and the players' phones (served by the guest portal) see the same round. Kept in `/tmp` so a reboot starts clean. |
@@ -341,6 +370,27 @@ screen admin password set <username> <password>
 ```
 
 Replace the placeholders with your chosen credentials; don't type the angle brackets literally. Admin passwords must be at least eight characters. This command passes the password as an argument, so avoid sharing terminal screenshots or shell history containing credentials.
+
+#### Announcements on the TV
+
+Open the admin page and use the **TV announcement** card, or go straight to it:
+
+```text
+http://<pi-ip-address>/announce
+```
+
+`/announce?text=Dinner%20is%20ready` opens with the message filled in, which makes a handy bookmark. It is only sent when you press **Show on TV**, so a link on its own can't take over the TV. From a terminal:
+
+```bash
+screen announce "Dinner is ready!" 15
+```
+
+- **Only while the TV is on.** If it is off, or PiTV can't tell, nothing happens and you are told why.
+- **Over anything:** the menu, games, screensavers, Stream Music, Screen Mirror and Sky. If the TV is on another input, PiTV borrows it and switches back afterwards.
+- **Games pause** and carry on where they were, including the Imposter vote timer. AirPlay keeps playing underneath, because pausing it would disconnect the phone.
+- Messages can be up to 120 characters and stay up for 3 to 60 seconds (10 by default). Emoji are left out because the TV font can't draw them.
+- Back or Home on a remote or gamepad takes the message down early. So does **Clear**, or `screen announce clear`.
+- Only admins can send them; guests can't.
 
 ### Guest page for friends and family
 
@@ -457,6 +507,25 @@ PITV_SKIP_REBOOT_PROMPT=1 ./deploy.sh
 
 This keeps a private backup of the existing PiTV data and moves uncommitted repository edits into Git stash before pulling. If there are no local edits, Git may say there was nothing to stash; that is fine. If a pull or update fails, stop and read the error instead of resetting the repository or deleting configuration files.
 
+### Auto-rollback (off by default)
+
+PiTV can go back to the previous version by itself when an update stops the menu from starting. **It is off until you turn it on:**
+
+```bash
+screen rollback on
+```
+
+| Command | What it does |
+|---|---|
+| `screen rollback on` | Turn it on. It applies from the next update. |
+| `screen rollback off` | Turn it off again. |
+| `screen rollback status` | Show whether it is on and which version is saved. |
+| `screen rollback now` | Go back to the saved version yourself (asks first). |
+
+While it is on, each update saves the working version, installs the new one, then waits up to three minutes for the new menu to draw a screen and stay up for 20 seconds. If it doesn't, or the installation fails part-way, the saved version is put back and a message appears on the TV. The failed version is kept in `/opt/pitv.failed`.
+
+It covers PiTV's own programs, the `screen` command and PiTV's services. It can't undo system packages, Homebridge or changes to your saved settings, and it can't help if the Raspberry Pi itself won't boot. Your `~/PiTV` checkout stays on the new version, so running `screen update` again retries it.
+
 ## Command reference
 
 Run commands on the Pi as your normal PiTV user, usually over SSH or at the Pi's terminal. PiTV installs its own `screen` command; it is not the usual terminal-multiplexer program.
@@ -473,6 +542,8 @@ Run commands on the Pi as your normal PiTV user, usually over SSH or at the Pi's
 | `screen on` | Request TV power-on. |
 | `screen off` | Request TV standby/off. |
 | `screen status` | Ask the TV for its CEC power status; may report unknown if the TV doesn't answer. |
+| `screen announce "<message>" [seconds]` | Show a full-screen message over anything on the TV and pause a running game. Only while the TV is on. |
+| `screen announce clear` | Take the message down early. |
 | `screen change` | Toggle between PiTV and Sky using the last detected input; if unknown, it switches to PiTV. |
 | `screen change pi` | Switch to PiTV's configured HDMI input (HDMI 2 by default in this setup). |
 | `screen change sky` | Switch to Sky's configured HDMI input (HDMI 1 by default in this setup). |
@@ -554,6 +625,7 @@ After three incorrect game PIN attempts, the game keypad locks. Repeated failed 
 | `screen update experimental` | The same, switching to `experimental` (official Homebridge UI). |
 | `screen update homebridge` | The same, switching to `HOMEBRIDGE` (PiTV's Homebridge UI fork). |
 | `screen update safe` | Back up device settings, then update from `main` and deploy it. |
+| `screen rollback on\|off\|status\|now` | [Auto-rollback](#auto-rollback-off-by-default) after a failed update. Off by default. |
 
 Updates do not intentionally reset your saved codes or accounts. Private settings backups are stored in `~/pitv-update-backups/`; local uncommitted code edits are preserved in Git stash.
 

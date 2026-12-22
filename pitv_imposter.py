@@ -211,7 +211,7 @@ def player_view(game_id, token):
         "players": names, "joined_count": joined, "player_count": len(names),
         "round_number": int(s.get("round_number", 1) or 1),
         "current_turn": names[idx] if 0 <= idx < len(names) else "",
-        "vote_ends_at": float(s.get("vote_ends_at", 0) or 0),
+        "vote_ends_at": _running_deadline(s, "vote_ends_at"),
         "my_vote": str(s.get("votes", {}).get(p.get("name", ""), "")),
         "results": copy.deepcopy(s.get("results", [])) if phase in ("results", "revealed") else [],
         "imposter": str(s.get("imposter", "")) if phase == "revealed" else "",
@@ -259,7 +259,7 @@ def set_vote(game_id, token, target):
     with _transaction(True) as s:
         p = _player_for_token(s, token)
         names = [str(x.get("name", "")) for x in s.get("players", [])]
-        if not s.get("active") or s.get("game_id") != game_id or s.get("phase") != "vote" or time.time() >= float(s.get("vote_ends_at", 0) or 0):
+        if not s.get("active") or s.get("game_id") != game_id or s.get("phase") != "vote" or time.time() >= _running_deadline(s, "vote_ends_at"):
             return {"ok": False, "error": "voting_closed"}
         if not p or target not in names:
             return {"ok": False, "error": "invalid_player"}
@@ -360,10 +360,30 @@ def start_vote(game_id):
         _begin_vote(s)
         return True
 
+def pause_deadlines():
+    """Freeze the vote and reveal timers while the TV shows an announcement."""
+    with _transaction(True) as s:
+        if s.get("active") and not s.get("paused_at"):
+            s["paused_at"] = time.time()
+
+def resume_deadlines():
+    """Restart the timers with the time that was left when they were frozen."""
+    with _transaction(True) as s:
+        paused_at = float(s.pop("paused_at", 0) or 0)
+        if paused_at:
+            for key in ("vote_ends_at", "reveal_at"):
+                if s.get(key):
+                    s[key] = float(s[key]) + time.time() - paused_at
+
+def _running_deadline(s, key):
+    """A deadline as it stands now, which moves along while the game is paused."""
+    ends_at, paused_at = float(s.get(key, 0) or 0), float(s.get("paused_at", 0) or 0)
+    return ends_at + time.time() - paused_at if ends_at and paused_at else ends_at
+
 def advance_deadlines(game_id, now=None):
     now = time.time() if now is None else now
     with _transaction(True) as s:
-        if not s.get("active") or s.get("game_id") != game_id:
+        if not s.get("active") or s.get("game_id") != game_id or s.get("paused_at"):
             return
         if s.get("phase") == "vote" and now >= float(s.get("vote_ends_at", 0) or 0):
             counts = {}

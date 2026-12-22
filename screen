@@ -27,6 +27,12 @@ TV power:
   screen status              read TV power, last input, PiTV sleep and service state
                               (read-only; does not issue HDMI-CEC commands)
 
+Announcements (admin web page: http://<pi-name>.local/announce):
+  screen announce "<message>" [seconds]  show a full-screen message over anything
+                                        on the TV and pause a running game; only
+                                        works while the TV is on (3-60s, default 10)
+  screen announce clear                 take the message down early
+
 TV input:
   screen change       toggle between PiTV and Sky using the current CEC input
   screen change pi    switch to PiTV (HDMI 2)
@@ -73,6 +79,13 @@ Updates:
   screen update safe                    update from the stable main branch
   screen update --force --reset         delete saved PiTV data, then recreate defaults
                                         (no settings backup; requires sudo authentication)
+
+Auto-rollback (OFF by default):
+  screen rollback on                    TURN IT ON: if the menu doesn't come up after
+                                        an update, go back to the last good version
+  screen rollback off                   turn it off again
+  screen rollback status                is it on, and what would it go back to?
+  screen rollback now                   go back to the saved version yourself
 
 System:
   screen version                        show the installed PiTV software version
@@ -395,6 +408,26 @@ case "$CMD" in
         exec /bin/bash "$UPDATE_SCRIPT" "$UPDATE_BRANCH" "${UPDATE_ARGS[@]}"
         ;;
 
+    rollback)
+        case "${2:-status}" in
+            on|off|status)
+                exec python3 /opt/pitv/pitv-config.py rollback "${2:-status}"
+                ;;
+            now)
+                read -r -p "Replace the installed PiTV with the saved version? [y/N]: " answer
+                if [[ "${answer,,}" != "y" ]]; then
+                    echo "Nothing was changed."
+                    exit 0
+                fi
+                exec sudo /bin/bash /usr/local/lib/pitv/rollback.sh restore "at your request"
+                ;;
+            *)
+                echo "Usage: screen rollback on|off|status|now" >&2
+                exit 1
+                ;;
+        esac
+        ;;
+
     version)
         if [[ $# -eq 1 ]]; then
             cat /opt/pitv/VERSION 2>/dev/null || echo "unknown"
@@ -402,6 +435,11 @@ case "$CMD" in
             shift
             exec python3 /opt/pitv/pitv-config.py interface "$@"
         fi
+        ;;
+
+    announce)
+        shift
+        exec python3 /opt/pitv/pitv_announce.py "$@"
         ;;
 
     joke)

@@ -11,10 +11,16 @@ umask 022
 # If deployment fails after stopping the PiTV services, make a best effort to
 # bring them back up instead of leaving the TV menu and portals stopped.
 PITV_SERVICES_STOPPED=0
+# Set once auto-rollback has a saved version to go back to (see below).
+ROLLBACK_ARMED=0
+ROLLBACK_REASON="the update could not be installed"
+ROLLBACK_SCRIPT="/usr/local/lib/pitv/rollback.sh"
 pitv_deploy_exit() {
     local rc=$?
     trap - EXIT
-    if [[ "$rc" -ne 0 && "$PITV_SERVICES_STOPPED" -eq 1 ]]; then
+    if [[ "$rc" -ne 0 && "$ROLLBACK_ARMED" -eq 1 ]]; then
+        sudo /bin/bash "$ROLLBACK_SCRIPT" restore "$ROLLBACK_REASON" || true
+    elif [[ "$rc" -ne 0 && "$PITV_SERVICES_STOPPED" -eq 1 ]]; then
         echo "Deployment failed; attempting to restart the PiTV services..."
         sudo systemctl start pitv-menu.service pitv-guest.service pitv-admin.service 2>/dev/null || true
     fi
@@ -153,6 +159,28 @@ chmod +x *.sh *.py 2>/dev/null || true
 
 # Ensure destination directory exists
 sudo mkdir -p /opt/pitv
+
+# ── Auto-rollback ───────────────────────────────────────────────────
+# OFF BY DEFAULT. Turn it on with:   screen rollback on
+# While it is off, nothing here or at the end of this script does anything
+# except install the script. rollback.sh explains what it covers.
+AUTO_ROLLBACK=0
+if [ -f rollback.sh ]; then
+    sudo install -D -o root -g root -m 0755 rollback.sh "$ROLLBACK_SCRIPT"
+    if sudo -u "${SUDO_USER:-$(id -un)}" -H python3 - auto-rollback-status \
+        < pitv_state.py >/dev/null 2>&1; then
+        AUTO_ROLLBACK=1
+        echo "Auto-rollback is ON; saving the version that is installed now..."
+        if ! sudo /bin/bash "$ROLLBACK_SCRIPT" save; then
+            echo "WARNING: the installed version could not be saved."
+        fi
+        if [ -f /var/lib/pitv/rollback/current/pitv/tv_menu.py ]; then
+            ROLLBACK_ARMED=1
+        else
+            echo "WARNING: there is no saved version, so this update can't be undone automatically."
+        fi
+    fi
+fi
 
 # Safely copy scripts, configs, and service files (skipping hidden folders like .git)
 sudo cp -f *.sh *.py *.service *.c /opt/pitv/ 2>/dev/null || true
@@ -306,6 +334,12 @@ if getent group video >/dev/null 2>&1; then
     sudo usermod -aG video "$PITV_USER"
 else
     echo "WARNING: the video group is missing; the Imposter PNG viewer may not access /dev/fb0."
+fi
+# Breakout keeps its high scores in a file shared by the games group. Being a
+# member lets PiTV start it without extra privileges, which is what allows a TV
+# announcement to be drawn over it.
+if getent group games >/dev/null 2>&1; then
+    sudo usermod -aG games "$PITV_USER"
 fi
 PITV_HOME="$(getent passwd "$PITV_USER" | cut -d: -f6)"
 if [ -z "$PITV_HOME" ] || [ ! -d "$PITV_HOME" ]; then
@@ -567,9 +601,23 @@ sudo systemctl restart pitv-guest.service
 sudo systemctl restart pitv-admin.service
 PITV_SERVICES_STOPPED=0
 
+if [ "$ROLLBACK_ARMED" -eq 1 ]; then
+    if ! sudo /bin/bash "$ROLLBACK_SCRIPT" check; then
+        ROLLBACK_REASON="the new menu did not start"
+        exit 1                 # pitv_deploy_exit puts the saved version back
+    fi
+    ROLLBACK_ARMED=0
+fi
+
 echo "----------------------------------------"
 echo "Deploy complete! All files synced to /opt/pitv/"
 echo "----------------------------------------"
+if [ "$AUTO_ROLLBACK" -eq 1 ]; then
+    echo "Auto-rollback is ON  (turn it off with: screen rollback off)."
+else
+    echo "Auto-rollback is OFF. To go back automatically when an update fails:"
+    echo "    screen rollback on"
+fi
 
 # The emergency (master) code used to be hardcoded in files that are in git, so
 # say so plainly until this Pi has one of its own.

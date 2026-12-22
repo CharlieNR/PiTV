@@ -48,6 +48,7 @@ from urllib.parse import parse_qs, urlparse
 import pitv_secrets
 import pitv_state
 import pitv_imposter
+import pitv_announce
 import pitv_pins
 
 ADMIN           = "--admin" in sys.argv[1:]
@@ -1203,6 +1204,22 @@ def controls_body(username):
         head = (f"<h1>PiTV Admin</h1><p class=muted>Signed in as {name}</p>" + pin_card)
         remote_open = '<div id=remoteView class="app-view admin-view">'
         remote_close = '</div>'
+        announce = f"""
+<div class=card>
+  <p class=section-label>TV announcement</p>
+  <p class=muted>Shows a full-screen message over anything on the TV and pauses a running game.
+    Only works while the TV is on.</p>
+  <form id=announceForm>
+    <input id=announceText type=text maxlength={pitv_announce.MAX_CHARS} autocomplete=off
+      placeholder="Dinner is ready!" aria-label="Announcement" required>
+    <input id=announceSeconds type=number inputmode=numeric aria-label="Seconds on screen"
+      min={pitv_announce.MIN_SECONDS} max={pitv_announce.MAX_SECONDS} value={pitv_announce.DEFAULT_SECONDS}>
+    <p class=muted>Seconds on screen ({pitv_announce.MIN_SECONDS}–{pitv_announce.MAX_SECONDS})</p>
+    <div class=row><button id=announceSend class=on type=submit>Show on TV</button>
+      <button type=button onclick="clearAnnouncement()">Clear</button></div>
+  </form>
+  <p id=announceStatus class=admin-status role=status aria-live=polite></p>
+</div>"""
         admin_view = f"""
 <div id=adminView class="app-view admin-view" hidden>
   <h1 class=tab-title>Admin</h1>
@@ -1256,6 +1273,7 @@ def controls_body(username):
         head = (f"<h1>PiTV Guest</h1><p class=muted>Signed in as {name}</p>" + pin_card)
         remote_open = ''
         remote_close = ''
+        announce = ''
         admin_view = ''
         pins_view = ''
         tab_nav = ''
@@ -1271,7 +1289,7 @@ def controls_body(username):
                '<button onclick="act(\'sky_power_on\')">Sky On</button>'
                '<button onclick="act(\'sky_power_off\')">Sky Standby</button>'
                '</div></div>')
-    return (remote_open + head + sky + """
+    return (remote_open + head + announce + sky + """
 <div class=card><div class=row>
   <button onclick="act('tv_on')">TV On</button>
   <button onclick="act('tv_off')">TV Off</button></div>
@@ -1374,6 +1392,35 @@ function showTab(which){
     if(tab)tab.classList.toggle('active',name===which);
   });
   if(which==='pins')loadAdminPins();
+}
+function postAnnouncement(url,fields){
+  var status=document.getElementById('announceStatus');
+  return fetch(url,{method:'POST',
+    headers:{'Content-Type':'application/x-www-form-urlencoded'},
+    body:new URLSearchParams(fields)})
+   .then(function(r){return r.json();})
+   .then(function(j){status.textContent=j.message||'Something went wrong.';return !!j.ok;})
+   .catch(function(){status.textContent='Could not contact PiTV.';return false;});
+}
+function clearAnnouncement(){postAnnouncement('/admin/announce/clear',{});}
+function setupAnnouncements(){
+  var form=document.getElementById('announceForm');
+  if(!form)return;
+  var text=document.getElementById('announceText'),send=document.getElementById('announceSend');
+  // /announce?text=Dinner opens with the message filled in; it is never sent
+  // until the button is pressed, so a link alone can't take over the TV.
+  if(location.pathname==='/announce'){
+    text.value=(new URLSearchParams(location.search).get('text')||'').slice(0,text.maxLength);
+    text.focus();
+  }
+  form.addEventListener('submit',function(event){
+    event.preventDefault();
+    send.disabled=true;
+    document.getElementById('announceStatus').textContent='Sending to the TV…';
+    postAnnouncement('/admin/announce',{text:text.value,
+      seconds:document.getElementById('announceSeconds').value})
+     .then(function(shown){send.disabled=false;if(shown)text.value='';});
+  });
 }
 function kickAllGuests(){
   if(!ADMIN)return;
@@ -1915,6 +1962,7 @@ function sync(){
   }).then(function(s){ if(s) apply(s); }).catch(function(){});
 }
 setupAdminForms();
+setupAnnouncements();
 if(ADMIN){
   showTab('remote');loadAdminPins();
   setInterval(function(){
@@ -2112,7 +2160,7 @@ class Handler(BaseHTTPRequestHandler):
                 print(f"Admin PIN list failed: {type(exc).__name__}: {exc}", flush=True)
                 self._json({"ok": False, "error": "pin_list_failed"}, code=500)
             return
-        if path != "/":
+        if path != "/" and not (ADMIN and path == "/announce"):
             self.send_response(404); self.end_headers(); return
 
         if not ADMIN and not guest_mode_on():
@@ -2155,12 +2203,27 @@ class Handler(BaseHTTPRequestHandler):
             if not self._session_user():
                 self._json({"ok": False, "error": "not_signed_in"}, code=401)
                 return
-            if path not in ("/admin/temp-pin", "/admin/temp-pin/remove", "/admin/show-pin"):
+            if path not in ("/admin/temp-pin", "/admin/temp-pin/remove", "/admin/show-pin",
+                            "/admin/announce", "/admin/announce/clear"):
                 self._json({"ok": False, "error": "not_found"}, code=404)
                 return
             body = self._body()
             if body is None:
                 self._json({"ok": False, "error": "bad_request"}, code=413)
+                return
+            if path == "/admin/announce":
+                # The answer comes from tv_menu, so "shown" means it really is
+                # on the screen, and a refusal (TV off) says why.
+                shown, message = pitv_announce.send(
+                    body.get("text", ""), body.get("seconds", ""),
+                    self._session_user())
+                self._json({"ok": shown, "message": message}, code=200 if shown else 409)
+                return
+            if path == "/admin/announce/clear":
+                cleared = pitv_announce.dismiss()
+                self._json({"ok": cleared, "message": "Announcement cleared." if cleared
+                            else "The PiTV menu isn't running."},
+                           code=200 if cleared else 503)
                 return
             if path == "/admin/show-pin":
                 name = " ".join(str(body.get("name", "")).split())
